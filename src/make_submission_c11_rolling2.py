@@ -61,9 +61,12 @@ for _item in _spec.split():
 TWEEDIE_ITER = 3338
 # --roll-exclude "GROCERY I|HOME CARE": families that keep the C+11 value (no rolling)
 ROLL_EXCLUDE = sys.argv[sys.argv.index("--roll-exclude") + 1].split("|") if "--roll-exclude" in sys.argv else []
+ROLL_SLOT = "--roll-slot" in sys.argv  # mix rolling only into the Trial17(+Tweedie) slots of the 80:20 blend
 _tag = "_".join(f"{a}-{b}_{round(w * 100, 1):g}" for (a, b), (w, _) in ROLL.items())
 if ROLL_EXCLUDE:
     _tag += f"_excl{len(ROLL_EXCLUDE)}fam"
+if ROLL_SLOT:
+    _tag += "_t17slot"
 OUT = SUB / (f"submission_store80_family20_c11_rolling_{_tag}_zero28_"
              + datetime.now().strftime("%Y%m%d_%H%M%S") + ".csv")
 
@@ -172,7 +175,16 @@ def main():
     c11 = final.copy()
 
     roll_w = sum(w for w, _ in ROLL.values())
-    mixed = (1 - roll_w) * final + sum(w * preds[k][order] for k, (w, _) in ROLL.items())
+    roll_sum = sum(w * preds[k][order] for k, (w, _) in ROLL.items())
+    if ROLL_SLOT:
+        # mix rolling only inside the Trial17(+Tweedie) slots before the 80:20 blend:
+        # slot' = (1 - roll_w) * slot + roll_sum, slot = Trial17 (+10% Tweedie where C+11 applies)
+        tw_rows = creg | ((f11 & ~ex))
+        slot = np.where(tw_rows, 0.9 * T + 0.1 * tw, T)
+        delta = roll_sum - roll_w * slot
+        mixed = final + 0.8 * np.where(~sc, delta, 0) + 0.2 * np.where(t17fam, delta, 0)
+    else:
+        mixed = (1 - roll_w) * final + roll_sum
     keep = test_raw.family.isin(ROLL_EXCLUDE).to_numpy()
     final = np.where(keep, final, mixed)
     print(f"[ROLL] excluded families {ROLL_EXCLUDE} -> {int(keep.sum())} rows keep C+11", flush=True)
@@ -199,7 +211,7 @@ def main():
     meta = {"weights": {**{f"rolling_{a}_{b_}": w for (a, b_), (w, _) in ROLL.items()}, "base_c11": 1 - sum(w for w, _ in ROLL.values())},
             "iterations": {"tweedie": TWEEDIE_ITER, **{f"rolling_{a}_{b_}": n for (a, b_), (_, n) in ROLL.items()}},
             "iterations_source": "Fold3 early stopping (inner holdout before test == Fold3)",
-            "families_11": F11, "rolling_excluded_families": ROLL_EXCLUDE, "zero28_rows": int(zm.sum())}
+            "families_11": F11, "rolling_excluded_families": ROLL_EXCLUDE, "rolling_in_trial17_slots_only": ROLL_SLOT, "zero28_rows": int(zm.sum())}
     OUT.with_suffix(".json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
     print(OUT)
 
