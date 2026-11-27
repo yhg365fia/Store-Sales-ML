@@ -48,9 +48,19 @@ CFG = ROOT / "results" / "trial17_cv_family721_oilraw_results" / "20261119_16470
 CACHE = ROOT / "results" / "test_pred_cache"
 F11 = ["GROCERY II", "GROCERY I", "PRODUCE", "EGGS", "HOME CARE", "DAIRY", "FROZEN FOODS", "PET SUPPLIES",
        "CLEANING", "BREAD/BAKERY", "PERSONAL CARE"]
-ROLL = {(7, 14): (0.20, 4581), (28, 56): (0.15, 6087), (7, 28): (0.10, 3235)}
+ITERS = {(7, 14): 4581, (28, 56): 6087, (7, 28): 3235}
+# --roll "7,14:0.075 7,28:0.075" overrides the default (candidate 2: 7·14 20%, 28·56 15%, 7·28 10%)
+_spec = "7,14:0.20 28,56:0.15 7,28:0.10"
+if "--roll" in sys.argv:
+    _spec = sys.argv[sys.argv.index("--roll") + 1]
+ROLL = {}
+for _item in _spec.split():
+    _w, _v = _item.split(":")
+    _k = tuple(int(x) for x in _w.split(","))
+    ROLL[_k] = (float(_v), ITERS[_k])
 TWEEDIE_ITER = 3338
-OUT = SUB / ("submission_store80_family20_c11_rolling2_7-14_20_28-56_15_7-28_10_zero28_"
+_tag = "_".join(f"{a}-{b}_{round(w * 100, 1):g}" for (a, b), (w, _) in ROLL.items())
+OUT = SUB / (f"submission_store80_family20_c11_rolling_{_tag}_zero28_"
              + datetime.now().strftime("%Y%m%d_%H%M%S") + ".csv")
 
 
@@ -179,7 +189,7 @@ def main():
           f"mean log diff {np.mean(np.log1p(c11_sales) - np.log1p(best.sales)):+.5f}")
     print(f"[CHECK] final vs current best: mean sales {best.sales.mean():.3f} -> {out.sales.mean():.3f} | "
           f"mean log diff {dl.mean():+.5f} | max |log diff| {np.abs(dl).max():.4f}")
-    meta = {"weights": {"rolling_7_14": 0.20, "rolling_28_56": 0.15, "rolling_7_28": 0.10, "base_c11": 0.55},
+    meta = {"weights": {**{f"rolling_{a}_{b_}": w for (a, b_), (w, _) in ROLL.items()}, "base_c11": 1 - sum(w for w, _ in ROLL.values())},
             "iterations": {"tweedie": TWEEDIE_ITER, **{f"rolling_{a}_{b_}": n for (a, b_), (_, n) in ROLL.items()}},
             "iterations_source": "Fold3 early stopping (inner holdout before test == Fold3)",
             "families_11": F11, "zero28_rows": int(zm.sum())}
