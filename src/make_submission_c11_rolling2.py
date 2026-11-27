@@ -59,7 +59,11 @@ for _item in _spec.split():
     _k = tuple(int(x) for x in _w.split(","))
     ROLL[_k] = (float(_v), ITERS[_k])
 TWEEDIE_ITER = 3338
+# --roll-exclude "GROCERY I|HOME CARE": families that keep the C+11 value (no rolling)
+ROLL_EXCLUDE = sys.argv[sys.argv.index("--roll-exclude") + 1].split("|") if "--roll-exclude" in sys.argv else []
 _tag = "_".join(f"{a}-{b}_{round(w * 100, 1):g}" for (a, b), (w, _) in ROLL.items())
+if ROLL_EXCLUDE:
+    _tag += f"_excl{len(ROLL_EXCLUDE)}fam"
 OUT = SUB / (f"submission_store80_family20_c11_rolling_{_tag}_zero28_"
              + datetime.now().strftime("%Y%m%d_%H%M%S") + ".csv")
 
@@ -168,7 +172,10 @@ def main():
     c11 = final.copy()
 
     roll_w = sum(w for w, _ in ROLL.values())
-    final = (1 - roll_w) * final + sum(w * preds[k][order] for k, (w, _) in ROLL.items())
+    mixed = (1 - roll_w) * final + sum(w * preds[k][order] for k, (w, _) in ROLL.items())
+    keep = test_raw.family.isin(ROLL_EXCLUDE).to_numpy()
+    final = np.where(keep, final, mixed)
+    print(f"[ROLL] excluded families {ROLL_EXCLUDE} -> {int(keep.sum())} rows keep C+11", flush=True)
 
     hist = pd.read_csv(ROOT / "data" / "train.csv", usecols=keys + ["sales"], parse_dates=["date"])
     zero, _ = zero_mask(hist, test_raw, test_raw.date.min(), 28)
@@ -192,7 +199,7 @@ def main():
     meta = {"weights": {**{f"rolling_{a}_{b_}": w for (a, b_), (w, _) in ROLL.items()}, "base_c11": 1 - sum(w for w, _ in ROLL.values())},
             "iterations": {"tweedie": TWEEDIE_ITER, **{f"rolling_{a}_{b_}": n for (a, b_), (_, n) in ROLL.items()}},
             "iterations_source": "Fold3 early stopping (inner holdout before test == Fold3)",
-            "families_11": F11, "zero28_rows": int(zm.sum())}
+            "families_11": F11, "rolling_excluded_families": ROLL_EXCLUDE, "zero28_rows": int(zm.sum())}
     OUT.with_suffix(".json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
     print(OUT)
 
