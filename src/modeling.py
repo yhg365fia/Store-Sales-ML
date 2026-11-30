@@ -542,7 +542,7 @@ def fit_fixed_or_early(xt, yt, xv, yv, n_iter=None, extra_params=None, init=None
 
 
 def run_variant_fold23(variant, reference_dir, output_dir, iter_mode="early", ridge_features=25, fixed_from=None,
-                       specs=None, past_windows=None):
+                       specs=None, past_windows=None, drop_closures=False):
     """Single global LightGBM variant vs Trial17 on folds 2/3 (25 features, TRIAL17_PARAMS, no post-processing).
 
     variant: "linear_tree" (linear_tree=True, linear_lambda=1.0) or
@@ -607,7 +607,7 @@ def run_variant_fold23(variant, reference_dir, output_dir, iter_mode="early", ri
                "iter_mode": iter_mode, "variant_iters_from": str(fixed_from) if fixed_from else None,
                "ridge_features": ridge_cols if variant == "ridge_residual" else None,
                "ridge": "alpha=1.0 lsqr, one-hot categoricals, median impute + indicator, scaler; in-sample on train",
-               "folds": specs or SPECS, "reference_dir": str(reference_dir), "post_processing": "none",
+               "folds": specs or SPECS, "drop_closures": CLOSURE_RUNS if drop_closures else None, "reference_dir": str(reference_dir), "post_processing": "none",
                "backtest_iterations": "inner holdout (last 16 days before cutoff) early stopping, then full refit (Trial17 and variant)"},
               output / "config.json")
     print(f"{variant} | Fold 2 + Fold 3 | iter_mode={iter_mode} | output {output}", flush=True)
@@ -616,6 +616,12 @@ def run_variant_fold23(variant, reference_dir, output_dir, iter_mode="early", ri
     for n_fold, (fold, spec) in enumerate((specs or SPECS).items(), 1):
         t_fold = time.time()
         train, valid = make_split(df, spec, store_ratio, family_uplift)
+        if drop_closures:
+            # Remove store-closure rows (>= 23 consecutive zero-sales days) from TRAINING only;
+            # features were computed on the unchanged data, validation rows are untouched.
+            closed = closure_mask(train)
+            print(f"[{fold.upper()}] drop closure rows from train: {int(closed.sum()):,} / {len(train):,}", flush=True)
+            train = train.loc[~closed].copy()
         if cv is not None:
             valid[CV] = valid.store_nbr.map(cv.loc[spec["valid_start"]]).astype(float)
         is_bt = fold not in SPECS
@@ -743,6 +749,19 @@ def run_variant_fold23(variant, reference_dir, output_dir, iter_mode="early", ri
     print("[COMPLETE]", output, flush=True)
 
 
+CLOSURE_RUNS = [  # store-level daily total sales == 0 for >= 23 consecutive days (store 43's 4 days excluded)
+    (18, "2016-08-15", "2016-12-02"), (24, "2014-04-14", "2014-07-23"), (25, "2016-08-22", "2016-10-26"),
+    (12, "2015-03-30", "2015-05-28"), (14, "2014-08-04", "2014-09-10"), (30, "2013-07-08", "2013-07-30"),
+]
+
+
+def closure_mask(frame: pd.DataFrame) -> pd.Series:
+    mask = pd.Series(False, index=frame.index)
+    for store, start, end in CLOSURE_RUNS:
+        mask |= frame["store_nbr"].astype(int).eq(store) & frame["date"].between(start, end)
+    return mask
+
+
 BT_SPECS = {
     "backtest1": {"train_end": "2016-07-30", "valid_start": "2016-07-31", "valid_end": "2016-08-15"},
     "backtest2": {"train_end": "2016-08-15", "valid_start": "2016-08-16", "valid_end": "2016-08-31"},
@@ -789,6 +808,17 @@ def run_group_fold23(group_col, reference_dir, output_dir, fixed_from=None, spec
     store_ratio = add_store_sales_ratio(df)
     family_uplift = add_family_sales_uplift(df)
     group_features = BASE_FEATURES
+    if extra_feature and extra_feature.startswith("roll_"):
+        # roll_<a>_<b>: lag364/lag28 replaced by two shift-16 rolling means (same as past_rolling variant)
+        from feature_engineering import add_rolling_features
+        wins = tuple(int(x) for x in extra_feature.split("_")[1:])
+        out = add_rolling_features(df[["date", "store_nbr", "family", "sales"]], shift=16, windows=wins)
+        cols = [f"sales_rolling_mean_16_{w}" for w in wins]
+        for col in cols:
+            df[col] = out[col].reindex(df.index).to_numpy()
+        del out
+        group_features = BASE23 + cols
+        print(f"group features: Base23 + {cols}", flush=True)
     if extra_feature == "family721":  # same family 7/21 uplift as the 80:20 family-side uplift model
         group_features = BASE_FEATURES + [FAMILY_UPLIFT]
     if extra_feature == "rate7_28":
@@ -911,7 +941,7 @@ def main() -> None:
                         help="With --group-fold23: earlier run dir; use the other fold's best_iteration")
     modes.add_argument("--variant-fold23", choices=["linear_tree", "ridge_residual", "tweedie", "family_uplift", "past_rolling", "past_ema", "store_cv"],
                         help="Single global LightGBM variant vs Trial17 on folds 2/3")
-    parser.add_argument("--group-extra-feature", choices=["rate7_28", "family721"],
+    parser.add_argument("--group-extra-feature", choices=["rate7_28", "family721", "roll_7_28", "roll_28_56"],
                         help="With --group-fold23: add one feature to the group models only")
     parser.add_argument("--iter-mode", choices=["early", "cross"], default="early")
     parser.add_argument("--backtests", nargs="+", choices=list(BT_SPECS),
@@ -919,6 +949,8 @@ def main() -> None:
     parser.add_argument("--ridge-features", type=int, choices=[25, 26], default=25)
     parser.add_argument("--past-windows", type=int, nargs=2,
                         help="With --variant-fold23 past_rolling/past_ema: two windows/spans (shift 16)")
+    parser.add_argument("--drop-closures", action="store_true",
+                        help="With --variant-fold23: drop the >=23-day store-closure rows from training only")
     args = parser.parse_args()
     if args.variant_fold23:
         run_variant_fold23(args.variant_fold23, (args.reference_dir or REFERENCE_DIR).resolve(),
@@ -926,7 +958,7 @@ def main() -> None:
                            args.iter_mode, args.ridge_features,
                            args.fixed_iter_from.resolve() if args.fixed_iter_from else None,
                            {k: BT_SPECS[k] for k in args.backtests} if args.backtests else None,
-                           args.past_windows)
+                           args.past_windows, args.drop_closures)
         return
     if args.group_fold23:
         run_group_fold23(args.group_fold23, (args.reference_dir or REFERENCE_DIR).resolve(),
