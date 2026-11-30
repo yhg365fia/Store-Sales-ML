@@ -49,6 +49,11 @@ CACHE = ROOT / "results" / "test_pred_cache"
 F11 = ["GROCERY II", "GROCERY I", "PRODUCE", "EGGS", "HOME CARE", "DAIRY", "FROZEN FOODS", "PET SUPPLIES",
        "CLEANING", "BREAD/BAKERY", "PERSONAL CARE"]
 ITERS = {(7, 14): 4581, (28, 56): 6087, (7, 28): 3235}
+# --drop-closures: rolling models trained without the >=23-day store-closure rows (Exp 61);
+# iterations = Fold3 early stopping of the closure-removed runs
+DROP_CLOSURES = "--drop-closures" in sys.argv
+if DROP_CLOSURES:
+    ITERS = {(7, 14): 6183, (7, 28): 3654}
 # --roll "7,14:0.075 7,28:0.075" overrides the default (candidate 2: 7·14 20%, 28·56 15%, 7·28 10%)
 _spec = "7,14:0.20 28,56:0.15 7,28:0.10"
 if "--roll" in sys.argv:
@@ -67,6 +72,8 @@ if ROLL_EXCLUDE:
     _tag += f"_excl{len(ROLL_EXCLUDE)}fam"
 if ROLL_SLOT:
     _tag += "_t17slot"
+if DROP_CLOSURES:
+    _tag += "_dropclos"
 OUT = SUB / (f"submission_store80_family20_c11_rolling_{_tag}_zero28_"
              + datetime.now().strftime("%Y%m%d_%H%M%S") + ".csv")
 
@@ -121,7 +128,7 @@ def main():
     keys = ["date", "store_nbr", "family"]
     both = pd.concat([train[keys + ["sales"]], test[keys].assign(sales=np.nan)], ignore_index=True)
     for wins, (_, n_iter) in ROLL.items():
-        tag = f"roll_{wins[0]}_{wins[1]}_iter{n_iter}"
+        tag = f"roll_{wins[0]}_{wins[1]}{'_dropclos' if DROP_CLOSURES else ''}_iter{n_iter}"
         cache = CACHE / f"{tag}.npy"
         if cache.exists():
             preds[wins] = np.load(cache)
@@ -135,6 +142,11 @@ def main():
             tr[c] = out[c].iloc[:len(train)].to_numpy()
             te[c] = out[c].iloc[len(train):].to_numpy()
         assert te[cols].notna().mean().min() > 0.95, "test rolling features mostly missing"
+        if DROP_CLOSURES:  # features computed on unchanged data; only the training rows are removed
+            from modeling import closure_mask
+            closed = closure_mask(tr)
+            print(f"[ROLL {wins}] drop closure rows from train: {int(closed.sum()):,} / {len(tr):,}", flush=True)
+            tr = tr.loc[~closed].copy()
         feats = fs.BASE23 + cols
         xt, xp = fs.make_matrices(tr, te, feats)
         t1 = time.time()
