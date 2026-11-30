@@ -638,6 +638,8 @@ def run_variant_fold23(variant, reference_dir, output_dir, iter_mode="early", ri
             inner = {"train_end": str((cutoff - pd.Timedelta(days=16)).date()),
                      "valid_start": str((cutoff - pd.Timedelta(days=15)).date()), "valid_end": str(cutoff.date())}
             itr, iva = make_split(df, inner, store_ratio, family_uplift)
+            if drop_closures:
+                itr = itr.loc[~closure_mask(itr)].copy()
             print(f"\n[{fold.upper()} {n_fold}] inner holdout {inner['valid_start']}~{inner['valid_end']} | "
                   f"train={len(itr):,}", flush=True)
             t0 = time.time()
@@ -768,6 +770,9 @@ BT_SPECS = {
     # 2017 Fold1: only with --fixed-iter-from (iterations from Fold2, no early stopping on Fold1)
     "fold1": {"train_end": "2017-06-28", "valid_start": "2017-06-29", "valid_end": "2017-07-14"},
     "backtest3": {"train_end": "2016-08-31", "valid_start": "2016-09-01", "valid_end": "2016-09-16"},
+    # store 43 closure (2016-11-14~17) inside validation, and the same dates one year earlier
+    "bt_s43_2016": {"train_end": "2016-11-09", "valid_start": "2016-11-10", "valid_end": "2016-11-25"},
+    "bt_s43_2015": {"train_end": "2015-11-09", "valid_start": "2015-11-10", "valid_end": "2015-11-25"},
 }
 
 
