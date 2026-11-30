@@ -542,7 +542,7 @@ def fit_fixed_or_early(xt, yt, xv, yv, n_iter=None, extra_params=None, init=None
 
 
 def run_variant_fold23(variant, reference_dir, output_dir, iter_mode="early", ridge_features=25, fixed_from=None,
-                       specs=None, past_windows=None, drop_closures=False):
+                       specs=None, past_windows=None, drop_closures=False, bt_fixed_iter=None):
     """Single global LightGBM variant vs Trial17 on folds 2/3 (25 features, TRIAL17_PARAMS, no post-processing).
 
     variant: "linear_tree" (linear_tree=True, linear_lambda=1.0) or
@@ -656,7 +656,9 @@ def run_variant_fold23(variant, reference_dir, output_dir, iter_mode="early", ri
                       flush=True)
             t0 = time.time()
             xt, xv = make_matrices(itr, iva, variant_features)
-            if variant == "tweedie":
+            if bt_fixed_iter:  # same fixed iteration for every compared variant (no inner early stopping)
+                n_var = int(bt_fixed_iter)
+            elif variant == "tweedie":
                 _, n_var = fit_fixed_or_early(xt, itr["sales"], xv, iva["sales"], None, extra,
                                               eval_metric=rmsle_raw_eval)
             else:
@@ -772,6 +774,8 @@ BT_SPECS = {
     "backtest3": {"train_end": "2016-08-31", "valid_start": "2016-09-01", "valid_end": "2016-09-16"},
     # store 43 closure (2016-11-14~17) inside validation, and the same dates one year earlier
     "bt_s43_2016": {"train_end": "2016-11-09", "valid_start": "2016-11-10", "valid_end": "2016-11-25"},
+    # one year after store 12's closure (2015-03-30~05-28); ends before the 2016-04-16 earthquake
+    "bt_s12_2016": {"train_end": "2016-03-29", "valid_start": "2016-03-30", "valid_end": "2016-04-14"},
     "bt_s43_2015": {"train_end": "2015-11-09", "valid_start": "2015-11-10", "valid_end": "2015-11-25"},
 }
 
@@ -954,6 +958,8 @@ def main() -> None:
     parser.add_argument("--ridge-features", type=int, choices=[25, 26], default=25)
     parser.add_argument("--past-windows", type=int, nargs=2,
                         help="With --variant-fold23 past_rolling/past_ema: two windows/spans (shift 16)")
+    parser.add_argument("--bt-fixed-iter", type=int,
+                        help="With --variant-fold23 --backtests: fixed variant iterations (no inner early stopping)")
     parser.add_argument("--drop-closures", action="store_true",
                         help="With --variant-fold23: drop the >=23-day store-closure rows from training only")
     args = parser.parse_args()
@@ -963,7 +969,7 @@ def main() -> None:
                            args.iter_mode, args.ridge_features,
                            args.fixed_iter_from.resolve() if args.fixed_iter_from else None,
                            {k: BT_SPECS[k] for k in args.backtests} if args.backtests else None,
-                           args.past_windows, args.drop_closures)
+                           args.past_windows, args.drop_closures, args.bt_fixed_iter)
         return
     if args.group_fold23:
         run_group_fold23(args.group_fold23, (args.reference_dir or REFERENCE_DIR).resolve(),
