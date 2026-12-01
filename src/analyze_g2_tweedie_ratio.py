@@ -22,6 +22,8 @@ KEYS = ["date", "store_nbr", "family"]
 EXCL = ["GROCERY I", "HOME CARE", "MAGAZINES", "PRODUCE"]
 FAM = sys.argv[sys.argv.index("--family") + 1] if "--family" in sys.argv else "GROCERY II"
 SLUG = "g2" if FAM == "GROCERY II" else FAM.split()[0].lower()
+ALT = sys.argv[sys.argv.index("--alt") + 1] if "--alt" in sys.argv else "tweedie"  # or family721
+ALT_KEY = {"tweedie": "tweedie", "family721": "family_uplift"}[ALT]
 GRID = np.round(np.arange(0, 1.0001, 0.1), 2)
 PB = ROOT / "results/past_sales_backtest"
 dirs = dict(l.split() for l in (LOGS / "dropclosure_dirs.txt").read_text().splitlines() if len(l.split()) == 2
@@ -99,7 +101,7 @@ def main():
         g = ref.family.eq(FAM).to_numpy()
         roll = 0.45 * r14[col].to_numpy() + 0.20 * r28[col].to_numpy()
         keep = ref.family.isin(EXCL).to_numpy()
-        shift = np.where(g, w["trial17"] * (cl["tweedie"] - cl["trial17"]), 0.0)
+        shift = np.where(g, w["trial17"] * (np.clip(comp[ALT_KEY], 0, None) if ALT_KEY != "tweedie" else cl["tweedie"]) - w["trial17"] * cl["trial17"], 0.0)
         print(f"[{tag}] C+11 rebuild max|diff| {err:.1e} | {FAM} rows {int(g.sum())} | weights " + ", ".join(f"{k} {sorted(set(np.round(w[k][g], 3)))}" for k in w) + f" | rolling excluded: {FAM in EXCL}", flush=True)
         info.append({"period": tag, "rebuild_err": err})
         base_all = base_g = None
@@ -114,7 +116,7 @@ def main():
                          "d_g2": rg - base_g, "sum_ratio_g2": float(np.expm1(pg).sum() / np.expm1(y[g]).sum())})
 
     t = pd.DataFrame(rows)
-    out = ROOT / "results" / "best_public_error_rank" / (f"{SLUG}_tweedie_ratio_" + datetime.now().strftime("%Y%m%d_%H%M%S"))
+    out = ROOT / "results" / "best_public_error_rank" / (f"{SLUG}_{ALT}_ratio_" + datetime.now().strftime("%Y%m%d_%H%M%S"))
     out.mkdir(parents=True)
     t.to_csv(out / "grid.csv", index=False, encoding="utf-8-sig")
     pd.DataFrame(info).to_csv(out / "rebuild_check.csv", index=False)
