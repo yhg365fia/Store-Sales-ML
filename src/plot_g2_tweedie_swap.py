@@ -16,14 +16,14 @@ import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from analyze_g2_tweedie_ratio import EXCL, FAM, KEYS, ROOT, cache, col, load, weights  # noqa: E402
+from analyze_g2_tweedie_ratio import EXCL, FAM, KEYS, SLUG, ROOT, cache, col, load, weights  # noqa: E402
 
 plt.rcParams["font.family"] = "Malgun Gothic"
 plt.rcParams["axes.unicode_minus"] = False
 RATIOS = {0.0: ("기준선 (교체 0%)", "#d62728"), 0.5: ("Tweedie 교체 50%", "#ff7f0e"), 1.0: ("Tweedie 교체 100%", "#9467bd")}
-STORES = [19, 5, 26, 50, 14]
+STORES = [int(x) for x in sys.argv[sys.argv.index("--stores") + 1].split(",")] if "--stores" in sys.argv else [19, 5, 26, 50, 14]
 TAGS = ["F1", "F2", "F3"]
-out = ROOT / "results" / "best_public_error_rank" / ("g2_swap_plots_" + datetime.now().strftime("%Y%m%d_%H%M%S"))
+out = ROOT / "results" / "best_public_error_rank" / (f"{SLUG}_swap_plots_" + datetime.now().strftime("%Y%m%d_%H%M%S"))
 out.mkdir(parents=True)
 
 data = {}
@@ -71,6 +71,8 @@ def label(tag):
 
 
 def ratios_txt(sub):
+    if sub.sales.sum() == 0:
+        return "실제합 0"
     return " / ".join(f"{sub[a].sum() / sub.sales.sum():.2f}" for a in RATIOS)
 
 
@@ -78,13 +80,13 @@ def ratios_txt(sub):
 fig, axes = plt.subplots(1, 3, figsize=(18, 5))
 for j, tag in enumerate(TAGS):
     sub = data[tag].groupby("date")[["sales", *RATIOS]].sum()
-    draw(axes[j], sub, hist_of(sub.index.min()), f"{label(tag)} GROCERY II 전 매장 합\n예측합/실제합 0%/50%/100%: {ratios_txt(sub)}")
+    draw(axes[j], sub, hist_of(sub.index.min()), f"{label(tag)} {FAM} 전 매장 합\n예측합/실제합 0%/50%/100%: {ratios_txt(sub)}")
 axes[0].set_ylabel("일별 판매량 합")
 h, l = axes[0].get_legend_handles_labels()
 fig.legend(h, l, loc="upper center", ncol=5, fontsize=9, bbox_to_anchor=(0.5, 1.02))
-fig.suptitle("GROCERY II 전 매장 합: 최고 Public 구성의 Trial17→Tweedie 교체 비율별 예측 (F1은 근사)", fontsize=13, y=1.09)
+fig.suptitle(f"{FAM} 전 매장 합: 최고 Public 구성의 Trial17→Tweedie 교체 비율별 예측 (F1은 근사)", fontsize=13, y=1.09)
 fig.tight_layout()
-fig.savefig(out / "g2_swap_total.png", dpi=110, bbox_inches="tight")
+fig.savefig(out / f"{SLUG}_swap_total.png", dpi=110, bbox_inches="tight")
 plt.close(fig)
 
 # figure 2: stores
@@ -98,8 +100,8 @@ for i, s in enumerate(STORES):
             axes[i, j].set_ylabel("판매량")
 h, l = axes[0, 0].get_legend_handles_labels()
 fig.legend(h, l, loc="upper center", ncol=5, fontsize=9, bbox_to_anchor=(0.5, 1.005))
-fig.suptitle("GROCERY II 대표 매장: Trial17→Tweedie 교체 비율별 예측 (F1은 근사)", fontsize=13, y=1.02)
+fig.suptitle(f"{FAM} 대표 매장: Trial17→Tweedie 교체 비율별 예측 (F1은 근사)", fontsize=13, y=1.02)
 fig.tight_layout()
-fig.savefig(out / "g2_swap_stores.png", dpi=110, bbox_inches="tight")
+fig.savefig(out / f"{SLUG}_swap_stores.png", dpi=110, bbox_inches="tight")
 plt.close(fig)
 print(f"saved -> {out}")

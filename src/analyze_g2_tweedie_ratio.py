@@ -4,7 +4,7 @@ C+11'(a) = C+11 + a * w_t17 * (tweedie - clip(t17)) on GROCERY II rows; rolling 
 C+11 is rebuilt from components and checked against results/per_group_logs/c11_rolling_eval_cache.npz.
 Periods: F2·F3 (cross-fixed), BT1·BT2·BT3 (drop-closure rolling), F1 reference only (earlier rolling -> approximation).
 
-Run from the project root:  .venv/Scripts/python.exe -u src/analyze_g2_tweedie_ratio.py
+Run from the project root:  .venv/Scripts/python.exe -u src/analyze_g2_tweedie_ratio.py [--family "SCHOOL AND OFFICE SUPPLIES"]
 """
 import sys
 from datetime import datetime
@@ -20,7 +20,8 @@ ROOT = Path(__file__).resolve().parent.parent
 LOGS = ROOT / "results" / "per_group_logs"
 KEYS = ["date", "store_nbr", "family"]
 EXCL = ["GROCERY I", "HOME CARE", "MAGAZINES", "PRODUCE"]
-FAM = "GROCERY II"
+FAM = sys.argv[sys.argv.index("--family") + 1] if "--family" in sys.argv else "GROCERY II"
+SLUG = "g2" if FAM == "GROCERY II" else FAM.split()[0].lower()
 GRID = np.round(np.arange(0, 1.0001, 0.1), 2)
 PB = ROOT / "results/past_sales_backtest"
 dirs = dict(l.split() for l in (LOGS / "dropclosure_dirs.txt").read_text().splitlines() if len(l.split()) == 2
@@ -99,7 +100,7 @@ def main():
         roll = 0.45 * r14[col].to_numpy() + 0.20 * r28[col].to_numpy()
         keep = ref.family.isin(EXCL).to_numpy()
         shift = np.where(g, w["trial17"] * (cl["tweedie"] - cl["trial17"]), 0.0)
-        print(f"[{tag}] C+11 rebuild max|diff| {err:.1e} | GROCERY II rows {int(g.sum())}", flush=True)
+        print(f"[{tag}] C+11 rebuild max|diff| {err:.1e} | {FAM} rows {int(g.sum())} | weights " + ", ".join(f"{k} {sorted(set(np.round(w[k][g], 3)))}" for k in w) + f" | rolling excluded: {FAM in EXCL}", flush=True)
         info.append({"period": tag, "rebuild_err": err})
         base_all = base_g = None
         for a in GRID:
@@ -113,7 +114,7 @@ def main():
                          "d_g2": rg - base_g, "sum_ratio_g2": float(np.expm1(pg).sum() / np.expm1(y[g]).sum())})
 
     t = pd.DataFrame(rows)
-    out = ROOT / "results" / "best_public_error_rank" / ("g2_tweedie_ratio_" + datetime.now().strftime("%Y%m%d_%H%M%S"))
+    out = ROOT / "results" / "best_public_error_rank" / (f"{SLUG}_tweedie_ratio_" + datetime.now().strftime("%Y%m%d_%H%M%S"))
     out.mkdir(parents=True)
     t.to_csv(out / "grid.csv", index=False, encoding="utf-8-sig")
     pd.DataFrame(info).to_csv(out / "rebuild_check.csv", index=False)
