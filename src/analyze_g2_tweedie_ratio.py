@@ -85,40 +85,45 @@ def load(tag):
     return ref, {k: np.asarray(v, dtype=float) for k, v in comp.items()}, r14, r28
 
 
-rows, info = [], []
-for tag in ["F2", "F3", "BT1", "BT3", "BT2", "F1"]:
-    y, fin, zm = cache[f"{tag}_y"], cache[f"{tag}_fin"], cache[f"{tag}_zm"]
-    ref, comp, r14, r28 = load(tag)
-    assert np.allclose(np.log1p(ref.sales.to_numpy()), y), f"{tag} row order differs"
-    assert r14[KEYS].equals(ref[KEYS]) and r28[KEYS].equals(ref[KEYS])
-    w = weights(ref)
-    cl = {k: (np.clip(v, 0, None) if k != "tweedie" else v) for k, v in comp.items()}
-    err = float(np.abs(sum(w[k] * cl[k] for k in w) - fin).max())
-    g = ref.family.eq(FAM).to_numpy()
-    roll = 0.45 * r14[col].to_numpy() + 0.20 * r28[col].to_numpy()
-    keep = ref.family.isin(EXCL).to_numpy()
-    shift = np.where(g, w["trial17"] * (cl["tweedie"] - cl["trial17"]), 0.0)
-    print(f"[{tag}] C+11 rebuild max|diff| {err:.1e} | GROCERY II rows {int(g.sum())}", flush=True)
-    info.append({"period": tag, "rebuild_err": err})
-    base_all = base_g = None
-    for a in GRID:
-        c11 = fin + a * shift
-        p = np.where(zm, 0.0, np.where(keep, c11, 0.35 * c11 + roll))
-        ra, rg = rmsle(p, y), rmsle(p[g], y[g])
-        if a == 0:
-            base_all, base_g = ra, rg
-        pg = np.clip(p[g], 0, None)
-        rows.append({"period": tag, "a": a, "rmsle_all": ra, "d_all": ra - base_all, "rmsle_g2": rg,
-                     "d_g2": rg - base_g, "sum_ratio_g2": float(np.expm1(pg).sum() / np.expm1(y[g]).sum())})
+def main():
+    rows, info = [], []
+    for tag in ["F2", "F3", "BT1", "BT3", "BT2", "F1"]:
+        y, fin, zm = cache[f"{tag}_y"], cache[f"{tag}_fin"], cache[f"{tag}_zm"]
+        ref, comp, r14, r28 = load(tag)
+        assert np.allclose(np.log1p(ref.sales.to_numpy()), y), f"{tag} row order differs"
+        assert r14[KEYS].equals(ref[KEYS]) and r28[KEYS].equals(ref[KEYS])
+        w = weights(ref)
+        cl = {k: (np.clip(v, 0, None) if k != "tweedie" else v) for k, v in comp.items()}
+        err = float(np.abs(sum(w[k] * cl[k] for k in w) - fin).max())
+        g = ref.family.eq(FAM).to_numpy()
+        roll = 0.45 * r14[col].to_numpy() + 0.20 * r28[col].to_numpy()
+        keep = ref.family.isin(EXCL).to_numpy()
+        shift = np.where(g, w["trial17"] * (cl["tweedie"] - cl["trial17"]), 0.0)
+        print(f"[{tag}] C+11 rebuild max|diff| {err:.1e} | GROCERY II rows {int(g.sum())}", flush=True)
+        info.append({"period": tag, "rebuild_err": err})
+        base_all = base_g = None
+        for a in GRID:
+            c11 = fin + a * shift
+            p = np.where(zm, 0.0, np.where(keep, c11, 0.35 * c11 + roll))
+            ra, rg = rmsle(p, y), rmsle(p[g], y[g])
+            if a == 0:
+                base_all, base_g = ra, rg
+            pg = np.clip(p[g], 0, None)
+            rows.append({"period": tag, "a": a, "rmsle_all": ra, "d_all": ra - base_all, "rmsle_g2": rg,
+                         "d_g2": rg - base_g, "sum_ratio_g2": float(np.expm1(pg).sum() / np.expm1(y[g]).sum())})
 
-t = pd.DataFrame(rows)
-out = ROOT / "results" / "best_public_error_rank" / ("g2_tweedie_ratio_" + datetime.now().strftime("%Y%m%d_%H%M%S"))
-out.mkdir(parents=True)
-t.to_csv(out / "grid.csv", index=False, encoding="utf-8-sig")
-pd.DataFrame(info).to_csv(out / "rebuild_check.csv", index=False)
-pd.set_option("display.width", 220)
-print(t.pivot(index="a", columns="period", values="d_all").mul(1e6).round(0).to_string())
-print(t.pivot(index="a", columns="period", values="d_g2").mul(1e4).round(1).to_string())
-five = t[t.period.isin(["F2", "F3", "BT1", "BT2", "BT3"])].groupby("a").d_all.mean()
-print("5-period mean d_all x1e6:", five.mul(1e6).round(0).to_dict())
-print(f"saved -> {out}")
+    t = pd.DataFrame(rows)
+    out = ROOT / "results" / "best_public_error_rank" / ("g2_tweedie_ratio_" + datetime.now().strftime("%Y%m%d_%H%M%S"))
+    out.mkdir(parents=True)
+    t.to_csv(out / "grid.csv", index=False, encoding="utf-8-sig")
+    pd.DataFrame(info).to_csv(out / "rebuild_check.csv", index=False)
+    pd.set_option("display.width", 220)
+    print(t.pivot(index="a", columns="period", values="d_all").mul(1e6).round(0).to_string())
+    print(t.pivot(index="a", columns="period", values="d_g2").mul(1e4).round(1).to_string())
+    five = t[t.period.isin(["F2", "F3", "BT1", "BT2", "BT3"])].groupby("a").d_all.mean()
+    print("5-period mean d_all x1e6:", five.mul(1e6).round(0).to_dict())
+    print(f"saved -> {out}")
+
+
+if __name__ == "__main__":
+    main()
