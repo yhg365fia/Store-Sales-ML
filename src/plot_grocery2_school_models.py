@@ -33,7 +33,13 @@ EXCL = ["GROCERY I", "HOME CARE", "MAGAZINES", "PRODUCE"]
 FAMS = {"GROCERY II": [19, 5, 26, 50], "SCHOOL AND OFFICE SUPPLIES": [45, 50, 47]}
 MODELS = {"best": ("최고 Public", "#d62728", 2.2), "s8020": ("80:20", "#1f77b4", 1.3),
           "t17": ("Trial17", "#2ca02c", 1.1), "tweedie": ("Tweedie", "#9467bd", 1.1),
-          "roll7_14": ("rolling 7·14", "#ff7f0e", 1.1), "roll7_28": ("rolling 7·28", "#8c564b", 1.1)}
+          "roll7_14": ("rolling 7·14", "#ff7f0e", 1.1), "roll7_28": ("rolling 7·28", "#8c564b", 1.1),
+          "cv": ("매장 CV", "#17becf", 1.1), "fam721": ("family721", "#e377c2", 1.1),
+          "perfam": ("품목별 LGBM", "#bcbd22", 1.1)}
+# extra single models: F2·F3 cross-fixed runs; F1 = saved 80:20 components (CV / uplift) and fixed-iter per-family run
+PERFAM = {"F1": "results/per_family_lgbm_fold1_fixediter/20261124_190805/fold1_paired_predictions.csv",
+          "F2": "results/per_family_lgbm_fixediter_fold23/20261123_191310_211089/fold2_paired_predictions.csv",
+          "F3": "results/per_family_lgbm_fixediter_fold23/20261123_191310_211089/fold3_paired_predictions.csv"}
 F1_ROLL = {"roll7_14": "results/past_sales_backtest/past_rolling_7_14_f1bt3_20261127_151009",
            "roll7_28": "results/past_sales_backtest/past_rolling_7_28_f1bt3_20261127_153426"}
 F1_TW = "results/tweedie_backtest/f1_bt3_20261125_154639"
@@ -54,9 +60,10 @@ for tag in ["F1", "F2", "F3"]:
         ref = r14
         tw = rd(Path(F1_TW) / "fold1_paired_predictions.csv")
         assert tw[KEYS].equals(ref[KEYS])
-        old = ref[KEYS].merge(rd(F1_8020)[KEYS + ["baseline_sales"]], on=KEYS, how="left")
-        assert old.baseline_sales.notna().all()
+        old = ref[KEYS].merge(rd(F1_8020)[KEYS + ["baseline_sales", "cv", "family_uplift"]], on=KEYS, how="left")
+        assert old.baseline_sales.notna().all() and old.cv.notna().all() and old.family_uplift.notna().all()
         s8020 = np.log1p(old.baseline_sales.to_numpy())
+        cvp, f721 = np.log1p(old.cv.to_numpy()), np.log1p(old.family_uplift.to_numpy())
         t17 = ref.baseline_pred_log_unclipped.to_numpy()
         twp = tw.experiment_pred_log_unclipped.to_numpy()
     else:
@@ -74,12 +81,16 @@ for tag in ["F1", "F2", "F3"]:
         s8020 = sum(w[k] * np.clip(comp[k], 0, None) for k in ["store_cv", "family_uplift"]) \
             + (w["trial17"] + w["tweedie"]) * np.clip(comp["trial17"], 0, None)
         t17, twp = comp["trial17"], comp["tweedie"]
+        cvp, f721 = comp["store_cv"], comp["family_uplift"]
+    pf = rd(PERFAM[tag])
+    assert pf[KEYS].equals(ref[KEYS])
     assert np.allclose(np.log1p(ref.sales.to_numpy()), y), f"{tag} row order differs"
     assert r14[KEYS].equals(ref[KEYS]) and r28[KEYS].equals(ref[KEYS])
     p14, p28 = r14.experiment_pred_log_unclipped.to_numpy(), r28.experiment_pred_log_unclipped.to_numpy()
     best = np.where(ref.family.isin(EXCL).to_numpy(), fin, 0.35 * fin + 0.45 * p14 + 0.20 * p28)
     P = {"best": np.where(zm, 0, best), "s8020": np.where(zm, 0, s8020), "t17": t17, "tweedie": twp,
-         "roll7_14": p14, "roll7_28": p28}
+         "roll7_14": p14, "roll7_28": p28, "cv": cvp, "fam721": f721,
+         "perfam": pf.experiment_pred_log_unclipped.to_numpy()}
     df = ref[KEYS + ["sales"]].copy()
     for k, v in P.items():
         df[k] = np.expm1(np.clip(v, 0, None))
@@ -135,7 +146,7 @@ for i, fam in enumerate(FAMS):
         if j == 0:
             axes[i, j].set_ylabel("일별 판매량 합")
 h, l = axes[0, 0].get_legend_handles_labels()
-fig.legend(h, l, loc="upper center", ncol=8, fontsize=9, bbox_to_anchor=(0.5, 0.965))
+fig.legend(h, l, loc="upper center", ncol=6, fontsize=9, bbox_to_anchor=(0.5, 0.965))
 fig.suptitle("GROCERY II·SCHOOL AND OFFICE SUPPLIES 전 매장 합: 실제 vs 모델별 예측 (Fold1·2·3)", fontsize=14, y=0.995)
 fig.tight_layout(rect=(0, 0, 1, 0.93))
 fig.savefig(out / "g2_school_family_total.png", dpi=110, bbox_inches="tight")
@@ -156,7 +167,7 @@ for fam, stores in FAMS.items():
             if j == 0:
                 axes[i, j].set_ylabel("판매량")
     h, l = axes[0, 0].get_legend_handles_labels()
-    fig.legend(h, l, loc="upper center", ncol=8, fontsize=9, bbox_to_anchor=(0.5, 1.0 - 0.02 * 4 / len(stores)))
+    fig.legend(h, l, loc="upper center", ncol=6, fontsize=9, bbox_to_anchor=(0.5, 1.0 - 0.02 * 4 / len(stores)))
     fig.suptitle(f"{fam} 대표 매장: 실제 vs 모델별 예측 (Fold1·2·3)", fontsize=14, y=1.0 + 0.01 * 4 / len(stores))
     fig.tight_layout(rect=(0, 0, 1, 0.95))
     name = "g2_stores" if fam == "GROCERY II" else "school_stores"
