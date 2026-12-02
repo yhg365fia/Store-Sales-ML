@@ -795,11 +795,13 @@ def add_rate_7_28(df: pd.DataFrame) -> None:
     df[RATE] = rate.stack(["store_nbr", "family"], future_stack=True).reindex(idx).to_numpy()
 
 
-def run_group_fold23(group_col, reference_dir, output_dir, fixed_from=None, specs=None, extra_feature=None):
+def run_group_fold23(group_col, reference_dir, output_dir, fixed_from=None, specs=None, extra_feature=None,
+                      only=None):
     """Per-group LightGBM (one model per store or family) vs global Trial17, folds 2/3.
 
     Only the training unit changes: same 25 features (constant ones kept), TRIAL17_PARAMS,
     early stopping on each group's own validation rows, no post-processing.
+    only: train just this one group (e.g. one family); Trial17 is then skipped (baseline columns NaN).
     fixed_from: earlier early-stopping run dir; each model (groups and global Trial17) then uses
     the best_iteration chosen on the OTHER fold, with no early stopping on the scored fold.
     """
@@ -836,15 +838,19 @@ def run_group_fold23(group_col, reference_dir, output_dir, fixed_from=None, spec
         add_rate_7_28(df)
         group_features = BASE_FEATURES + [RATE]  # group models only; Trial17 keeps 25 features
         print(f"{RATE}: non-null {df[RATE].notna().mean():.3f} | mean {df[RATE].mean():+.4f}", flush=True)
+    if extra_feature == "lag350":  # last year's value 14 days later (364 - 14); 350 > 16 so no leakage
+        df["sales_lag_350"] = df.groupby(KEYS, observed=True)["sales"].shift(350)
+        group_features = BASE_FEATURES + ["sales_lag_350"]
+        print(f"sales_lag_350: non-null {df['sales_lag_350'].notna().mean():.3f}", flush=True)
 
     tag = "store" if group_col == "store_nbr" else "family"
     retrain_base = specs is not None  # backtests: no saved Trial17 with identical settings -> retrain in-script
     specs = specs or SPECS
-    suffix = (f"_{extra_feature}" if extra_feature else "") + ("_fixediter" if fixed_iters else "") + ("_backtest" if retrain_base else "_fold23")
+    suffix = (f"_{extra_feature}" if extra_feature else "") + (f"_only_{str(only).split()[0].lower()}" if only else "") + ("_fixediter" if fixed_iters else "") + ("_backtest" if retrain_base else "_fold23")
     output = output_dir or PROJECT_ROOT / f"results/per_{tag}_lgbm{suffix}" / datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     output.mkdir(parents=True)
     save_json({"group_col": group_col, "features": group_features, "params": TRIAL17_PARAMS,
-               "early_stopping_rounds": EARLY_STOPPING_ROUNDS, "folds": specs,
+               "early_stopping_rounds": EARLY_STOPPING_ROUNDS, "folds": specs, "only": only,
                "trial17": "retrained in-script, early stopping on scored window" if retrain_base else "saved predictions",
                "reference_dir": str(reference_dir), "post_processing": "none",
                "iterations": (f"fixed: other fold's best_iteration from {fixed_from}; Trial17 global "
@@ -857,7 +863,10 @@ def run_group_fold23(group_col, reference_dir, output_dir, fixed_from=None, spec
         t_fold = time.time()
         train, valid = make_split(df, spec, store_ratio, family_uplift)
         base_score = None  # with retrain_base + fixed_iters, Trial17 is fitted below with fixed iterations
-        if retrain_base and fixed_iters:
+        if only is not None:
+            print(f"\n[{fold.upper()}] only {only}: Trial17 skipped | train={len(train):,}", flush=True)
+            base = np.full(len(valid), np.nan)
+        elif retrain_base and fixed_iters:
             pass
         elif retrain_base:
             print(f"\n[{fold.upper()}] Trial17 global train (early stopping) | train={len(train):,}", flush=True)
@@ -871,7 +880,7 @@ def run_group_fold23(group_col, reference_dir, output_dir, fixed_from=None, spec
             base, base_score = load_trial17_predictions(valid, fold, reference_dir, reference_scores)
         if base_score is not None:
             print(f"\n[{fold.upper()}] Trial17 RMSLE={base_score['rmsle']:.6f}", flush=True)
-        if fixed_iters:
+        if fixed_iters and only is None:
             n_base = int(reference_scores.loc[other[fold], "best_iteration"])
             print(f"[{fold.upper()}] Trial17 global retrain, fixed {n_base} iterations "
                   f"(from {other[fold]})", flush=True)
@@ -891,7 +900,7 @@ def run_group_fold23(group_col, reference_dir, output_dir, fixed_from=None, spec
             print(f"[{fold.upper()}] Trial17 fixed-iter RMSLE={base_score['rmsle']:.6f} | "
                   f"{(time.time() - t0) / 60:.1f} min", flush=True)
         pred = np.full(len(valid), np.nan)
-        labels = sorted(valid[group_col].unique())
+        labels = [only] if only is not None else sorted(valid[group_col].unique())
         for n, label in enumerate(labels, 1):
             t0 = time.time()
             tr = train.loc[train[group_col].eq(label)]
@@ -901,7 +910,7 @@ def run_group_fold23(group_col, reference_dir, output_dir, fixed_from=None, spec
             print(f"[{fold.upper()} {tag} {n}/{len(labels)}: {label}] train={len(tr):,} valid={len(va):,}", flush=True)
             n_fixed = fixed_iters[(other[fold], label)] if fixed_iters else None
             pred[vmask], best = fit_fixed_or_early(xt, tr[TARGET], xv, va[TARGET], n_fixed)
-            g_base = metrics(va["sales"].to_numpy(), base[vmask])["rmsle"]
+            g_base = metrics(va["sales"].to_numpy(), base[vmask])["rmsle"] if only is None else float("nan")
             g_exp = metrics(va["sales"].to_numpy(), pred[vmask])["rmsle"]
             iters.append(dict(fold=fold, **{group_col: label}, best_iteration=best, seconds=time.time() - t0))
             print(f"  best_iter={best} | RMSLE group {g_exp:.6f} (Trial17 {g_base:.6f}, "
@@ -910,6 +919,22 @@ def run_group_fold23(group_col, reference_dir, output_dir, fixed_from=None, spec
             del xt, xv, tr, va
             gc.collect()
         actual = valid["sales"].to_numpy(dtype=np.float64)
+        if only is not None:
+            keep = valid[group_col].eq(only).to_numpy()
+            paired = valid.loc[keep, ROW_KEYS + ["sales", "onpromotion"]].copy()
+            paired["baseline_pred_log_unclipped"] = np.nan
+            paired["experiment_pred_log_unclipped"] = pred[keep]
+            save_csv(paired, output / f"{fold}_paired_predictions.csv")
+            overall.append({"fold": fold, "group": only, "rows": int(keep.sum()),
+                            "experiment_rmsle": metrics(actual[keep], pred[keep])["rmsle"],
+                            "best_iteration": iters[-1]["best_iteration"], "minutes": (time.time() - t_fold) / 60})
+            save_csv(pd.DataFrame(overall), output / "overall_comparison.csv")
+            save_csv(pd.DataFrame(iters), output / "group_iterations.csv")
+            print(f"[{fold.upper()} DONE] {only} RMSLE={overall[-1]['experiment_rmsle']:.6f} | "
+                  f"best_iter {overall[-1]['best_iteration']} | {overall[-1]['minutes']:.1f} min", flush=True)
+            del train, valid, paired
+            gc.collect()
+            continue
         overall.append({**scored_pair(actual, base, pred, fold, model=f"per_{tag}"),
                         "baseline_best_iteration": base_score["best_iteration"],
                         "blend50_rmsle": metrics(actual, 0.5 * base + 0.5 * pred)["rmsle"],
@@ -953,8 +978,9 @@ def main() -> None:
     # "trial17": plain Trial17 (25 features, TRIAL17_PARAMS) retrained by this function, e.g. with --drop-closures
     modes.add_argument("--variant-fold23", choices=["linear_tree", "ridge_residual", "tweedie", "family_uplift", "past_rolling", "past_ema", "store_cv", "trial17"],
                         help="Single global LightGBM variant vs Trial17 on folds 2/3")
-    parser.add_argument("--group-extra-feature", choices=["rate7_28", "family721", "roll_7_28", "roll_28_56"],
+    parser.add_argument("--group-extra-feature", choices=["rate7_28", "family721", "roll_7_28", "roll_28_56", "lag350"],
                         help="With --group-fold23: add one feature to the group models only")
+    parser.add_argument("--group-only", help="With --group-fold23: train only this one group (Trial17 skipped)")
     parser.add_argument("--iter-mode", choices=["early", "cross"], default="early")
     parser.add_argument("--backtests", nargs="+", choices=list(BT_SPECS),
                         help="With --group-fold23: run on 2016 backtests instead (Trial17 retrained in-script)")
@@ -979,7 +1005,7 @@ def main() -> None:
                          args.output_dir.resolve() if args.output_dir else None,
                          args.fixed_iter_from.resolve() if args.fixed_iter_from else None,
                          {k: BT_SPECS[k] for k in args.backtests} if args.backtests else None,
-                         args.group_extra_feature)
+                         args.group_extra_feature, args.group_only)
         return
     if args.rf_cv_fold23 or args.ridge_cv_fold23:
         method = "ridge" if args.ridge_cv_fold23 else "rf"
