@@ -842,6 +842,22 @@ def run_group_fold23(group_col, reference_dir, output_dir, fixed_from=None, spec
         df["sales_lag_350"] = df.groupby(KEYS, observed=True)["sales"].shift(350)
         group_features = BASE_FEATURES + ["sales_lag_350"]
         print(f"sales_lag_350: non-null {df['sales_lag_350'].notna().mean():.3f}", flush=True)
+    start_fixed = {}  # feature -> wide table (date x store/family); validation rows take the valid_start value
+    if extra_feature in ("recent7", "yoy7"):
+        # Per store x family, history before the row date (d-7..d-1). Train rows: own date; validation rows:
+        # fixed at valid_start (same convention as store ratio / family uplift).
+        wide = df.pivot_table(index="date", columns=["store_nbr", "family"], values="sales", observed=True).asfreq("D")
+        mean7 = wide.shift(1).rolling(7, min_periods=7).mean()
+        if extra_feature == "recent7":
+            col, table = "sales_mean7_prev", mean7
+        else:  # this year's last 7 days vs the same 7 days one year (364 d) earlier; +1 avoids 0 division
+            col = "sales_yoy7_log_ratio"
+            table = np.log1p(mean7) - np.log1p(wide.shift(365).rolling(7, min_periods=7).mean())
+        idx = pd.MultiIndex.from_frame(df[["date", "store_nbr", "family"]])
+        df[col] = table.stack(["store_nbr", "family"], future_stack=True).reindex(idx).to_numpy()
+        start_fixed[col] = table
+        group_features = BASE_FEATURES + [col]
+        print(f"{col}: non-null {df[col].notna().mean():.3f}", flush=True)
 
     tag = "store" if group_col == "store_nbr" else "family"
     retrain_base = specs is not None  # backtests: no saved Trial17 with identical settings -> retrain in-script
@@ -862,6 +878,13 @@ def run_group_fold23(group_col, reference_dir, output_dir, fixed_from=None, spec
     for fold, spec in specs.items():
         t_fold = time.time()
         train, valid = make_split(df, spec, store_ratio, family_uplift)
+        for col, table in start_fixed.items():
+            at_start = table.loc[pd.Timestamp(spec["valid_start"])]
+            valid[col] = pd.MultiIndex.from_frame(valid[["store_nbr", "family"]]).map(at_start.to_dict()).to_numpy(dtype=float)
+            if only is not None:
+                v = valid.loc[valid[group_col].eq(only), col]
+                print(f"[{fold.upper()}] {col} at {spec['valid_start']} ({only}): mean {v.mean():.4f} "
+                      f"median {v.median():.4f} min {v.min():.4f} max {v.max():.4f} NaN {int(v.isna().sum())}", flush=True)
         base_score = None  # with retrain_base + fixed_iters, Trial17 is fitted below with fixed iterations
         if only is not None:
             print(f"\n[{fold.upper()}] only {only}: Trial17 skipped | train={len(train):,}", flush=True)
@@ -978,7 +1001,7 @@ def main() -> None:
     # "trial17": plain Trial17 (25 features, TRIAL17_PARAMS) retrained by this function, e.g. with --drop-closures
     modes.add_argument("--variant-fold23", choices=["linear_tree", "ridge_residual", "tweedie", "family_uplift", "past_rolling", "past_ema", "store_cv", "trial17"],
                         help="Single global LightGBM variant vs Trial17 on folds 2/3")
-    parser.add_argument("--group-extra-feature", choices=["rate7_28", "family721", "roll_7_28", "roll_28_56", "lag350"],
+    parser.add_argument("--group-extra-feature", choices=["rate7_28", "family721", "roll_7_28", "roll_28_56", "lag350", "recent7", "yoy7"],
                         help="With --group-fold23: add one feature to the group models only")
     parser.add_argument("--group-only", help="With --group-fold23: train only this one group (Trial17 skipped)")
     parser.add_argument("--iter-mode", choices=["early", "cross"], default="early")
