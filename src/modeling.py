@@ -638,6 +638,8 @@ def run_variant_fold23(variant, reference_dir, output_dir, iter_mode="early", ri
             inner = {"train_end": str((cutoff - pd.Timedelta(days=16)).date()),
                      "valid_start": str((cutoff - pd.Timedelta(days=15)).date()), "valid_end": str(cutoff.date())}
             itr, iva = make_split(df, inner, store_ratio, family_uplift)
+            if cv is not None:  # same as the scored window: CV frozen at the inner holdout start (no leakage)
+                iva[CV] = iva.store_nbr.map(cv.loc[inner["valid_start"]]).astype(float)
             if drop_closures:
                 itr = itr.loc[~closure_mask(itr)].copy()
             print(f"\n[{fold.upper()} {n_fold}] inner holdout {inner['valid_start']}~{inner['valid_end']} | "
@@ -948,7 +950,8 @@ def main() -> None:
                         help="One Trial17 LightGBM per store or per family on folds 2/3")
     parser.add_argument("--fixed-iter-from", type=Path,
                         help="With --group-fold23: earlier run dir; use the other fold's best_iteration")
-    modes.add_argument("--variant-fold23", choices=["linear_tree", "ridge_residual", "tweedie", "family_uplift", "past_rolling", "past_ema", "store_cv"],
+    # "trial17": plain Trial17 (25 features, TRIAL17_PARAMS) retrained by this function, e.g. with --drop-closures
+    modes.add_argument("--variant-fold23", choices=["linear_tree", "ridge_residual", "tweedie", "family_uplift", "past_rolling", "past_ema", "store_cv", "trial17"],
                         help="Single global LightGBM variant vs Trial17 on folds 2/3")
     parser.add_argument("--group-extra-feature", choices=["rate7_28", "family721", "roll_7_28", "roll_28_56"],
                         help="With --group-fold23: add one feature to the group models only")
