@@ -67,6 +67,13 @@ TWEEDIE_ITER = 3338
 # --roll-exclude "GROCERY I|HOME CARE": families that keep the C+11 value (no rolling)
 ROLL_EXCLUDE = sys.argv[sys.argv.index("--roll-exclude") + 1].split("|") if "--roll-exclude" in sys.argv else []
 ROLL_SLOT = "--roll-slot" in sys.argv  # mix rolling only into the Trial17(+Tweedie) slots of the 80:20 blend
+# --c11-drop-stores "18,25": inside C+11, on these stores only, replace each component (Trial17, Tweedie, CV, uplift)
+# by its closure-removed version (Exp 62): final += weight x (drop - no-drop). Same iterations for both versions:
+# Trial17 7418 / uplift 6000 (existing test files), Tweedie 3338 (cache), CV 4416 (Fold3 early; both versions trained).
+C11_DROP_STORES = ([int(s) for s in sys.argv[sys.argv.index("--c11-drop-stores") + 1].split(",")]
+                   if "--c11-drop-stores" in sys.argv else [])
+UPLIFT_CSV = SUB / "trial17_family_uplift_6000_20261114_183126_451319" / "submission_trial17_family_uplift_6000.csv"
+COMP_ITERS = {"t17": 7418, "tw": TWEEDIE_ITER, "uplift": 6000, "cv": 4416}
 _tag = "_".join(f"{a}-{b}_{round(w * 100, 1):g}" for (a, b), (w, _) in ROLL.items())
 if ROLL_EXCLUDE:
     _tag += f"_excl{len(ROLL_EXCLUDE)}fam"
@@ -74,6 +81,8 @@ if ROLL_SLOT:
     _tag += "_t17slot"
 if DROP_CLOSURES:
     _tag += "_dropclos"
+if C11_DROP_STORES:
+    _tag += "_c11dropclos_s" + "-".join(map(str, C11_DROP_STORES))
 OUT = SUB / (f"submission_store80_family20_c11_rolling_{_tag}_zero28_"
              + datetime.now().strftime("%Y%m%d_%H%M%S") + ".csv")
 
@@ -157,6 +166,49 @@ def main():
         del xt, xp, tr, te, out
         gc.collect()
 
+    comps = {}  # name -> (no-drop, drop) test log predictions, test (prepare_test) order
+    if C11_DROP_STORES:
+        from modeling import closure_mask
+        fs.add_family_uplift(train, test)
+        cv_name = "store_sales_cv_28d"
+        daily = train.groupby(["date", "store_nbr"], observed=True).sales.sum().unstack().asfreq("D")
+        hist = daily.reindex(pd.date_range(daily.index.min(), fs.TEST_START)).shift(1).rolling(28, min_periods=28)
+        cvt = hist.std(ddof=1).div(hist.mean().where(hist.mean() > 0))
+        train[cv_name] = cvt.stack().reindex(pd.MultiIndex.from_frame(train[["date", "store_nbr"]])).to_numpy()
+        test[cv_name] = test.store_nbr.map(cvt.loc[fs.TEST_START]).astype(float).to_numpy()
+        print(f"[COMP] test CV non-null {test[cv_name].notna().mean():.3f}, uplift non-null "
+              f"{test[fs.UPLIFT_FEATURE].notna().mean():.3f}", flush=True)
+        closed = closure_mask(train)
+        print(f"[COMP] closure rows removed from train: {int(closed.sum()):,} / {len(train):,}", flush=True)
+        tw_extra = {"objective": "tweedie", "tweedie_variance_power": 1.5, "metric": "None"}
+        # no-drop versions are retrained with this same code (Tweedie no-drop = existing cache) so that
+        # drop - no-drop differs only in the training rows
+        jobs = [("t17", fs.BASE_FEATURES, None, True), ("tw", fs.BASE_FEATURES, tw_extra, True),
+                ("uplift", fs.FEATURES, None, True), ("cv", fs.BASE_FEATURES + [cv_name], None, True),
+                ("cv", fs.BASE_FEATURES + [cv_name], None, False), ("t17", fs.BASE_FEATURES, None, False),
+                ("uplift", fs.FEATURES, None, False)]
+        for name, feats, extra, drop in jobs:
+            n_iter = COMP_ITERS[name]
+            cache = CACHE / f"comp_{name}{'_dropclos' if drop else ''}_iter{n_iter}.npy"
+            if cache.exists():
+                pred = np.load(cache)
+                print(f"[COMP {name} drop={drop}] cached {cache}", flush=True)
+            else:
+                tr = train.loc[~closed] if drop else train
+                xt, xp = fs.make_matrices(tr, test, feats)
+                t1 = time.time()
+                print(f"[COMP {name} drop={drop}] full train {n_iter} iterations | features {len(feats)} | "
+                      f"train {len(tr):,}", flush=True)
+                if name == "tw":
+                    pred = np.log1p(np.clip(fit_predict(xt, tr["sales"], xp, n_iter, extra), 0, None))
+                else:
+                    pred = np.clip(fit_predict(xt, tr[fs.TARGET], xp, n_iter), 0, None)
+                np.save(cache, pred)
+                print(f"[COMP {name} drop={drop}] done {(time.time() - t1) / 60:.1f} min", flush=True)
+                del xt, xp
+                gc.collect()
+            comps.setdefault(name, {})["drop" if drop else "nodrop"] = pred
+
     # Assemble on test.csv order
     cfg = json.loads(CFG.read_text(encoding="utf-8"))
     test_raw = pd.read_csv(ROOT / "data" / "test.csv", parse_dates=["date"])
@@ -185,6 +237,30 @@ def main():
     final[store_slot] += 0.8 * d[store_slot]
     final[fam_slot] += 0.2 * d[fam_slot]
     c11 = final.copy()
+
+    if C11_DROP_STORES:
+        from analyze_dropclos_models import weights
+        U = np.log1p(pd.read_csv(UPLIFT_CSV).set_index("id").sales.reindex(test_raw.id).to_numpy())
+        chk = ~sc & fu
+        print(f"[CHECK] 80:20 non-CV-store uplift rows = 0.8 T17 + 0.2 uplift: max diff "
+              f"{np.abs(b[chk] - (0.8 * T[chk] + 0.2 * U[chk])).max():.2e}", flush=True)
+        for name, saved in [("t17", T), ("uplift", U)]:
+            re_ = comps[name]["nodrop"][order]
+            print(f"[CHECK] retrained no-drop {name} vs saved test file: mean |log diff| "
+                  f"{np.abs(re_ - saved).mean():.5f}, corr {np.corrcoef(re_, saved)[0, 1]:.6f}", flush=True)
+        comps["tw"]["nodrop"] = preds["tw"]
+        w = weights(test_raw)
+        key = {"t17": "trial17", "tw": "tweedie", "cv": "store_cv", "uplift": "family_uplift"}
+        rows = test_raw.store_nbr.isin(C11_DROP_STORES).to_numpy()
+        for name, v in comps.items():
+            new = v["drop"][order]
+            old = v["nodrop"][order]
+            delta = np.where(rows, w[key[name]] * (new - old), 0.0)
+            final += delta
+            print(f"[C11 DROP {name}] stores {C11_DROP_STORES}: mean log change {delta[rows].mean():+.5f} | "
+                  f"weight mean {w[key[name]][rows].mean():.3f} | comp diff mean {(new - old)[rows].mean():+.4f}",
+                  flush=True)
+        c11 = final.copy()
 
     roll_w = sum(w for w, _ in ROLL.values())
     roll_sum = sum(w * preds[k][order] for k, (w, _) in ROLL.items())

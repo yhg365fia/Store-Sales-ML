@@ -7,6 +7,7 @@ import gc
 import json
 import os
 import sys
+import warnings
 from datetime import datetime
 from pathlib import Path
 
@@ -523,7 +524,8 @@ def rmsle_raw_eval(y_true, y_pred):
     return "rmsle", float(np.sqrt(np.mean(err ** 2))), False
 
 
-def fit_fixed_or_early(xt, yt, xv, yv, n_iter=None, extra_params=None, init=None, init_v=None, eval_metric="rmse"):
+def fit_fixed_or_early(xt, yt, xv, yv, n_iter=None, extra_params=None, init=None, init_v=None, eval_metric="rmse",
+                       weight=None):
     """n_iter=None: early stopping on (xv, yv). Otherwise fixed n_iter rounds (valid only logged).
     init/init_v: optional base-margin (e.g. Ridge log prediction); returned prediction includes it."""
     params = {**TRIAL17_PARAMS, **(extra_params or {})}
@@ -533,7 +535,7 @@ def fit_fixed_or_early(xt, yt, xv, yv, n_iter=None, extra_params=None, init=None
     else:
         params["n_estimators"] = int(n_iter)
     model = lgb.LGBMRegressor(**params)
-    model.fit(xt, yt, init_score=init, eval_set=[(xv, yv)], eval_names=["valid"], eval_metric=eval_metric,
+    model.fit(xt, yt, sample_weight=weight, init_score=init, eval_set=[(xv, yv)], eval_names=["valid"], eval_metric=eval_metric,
               eval_init_score=None if init_v is None else [init_v],
               categorical_feature=CATEGORICAL, callbacks=callbacks)
     best = int(n_iter) if n_iter is not None else int(model.best_iteration_ or MAX_ESTIMATORS)
@@ -541,8 +543,65 @@ def fit_fixed_or_early(xt, yt, xv, yv, n_iter=None, extra_params=None, init=None
     return (pred if init_v is None else pred + init_v), best
 
 
+NN_PARAMS = {"hidden": (256, 128, 64), "lr": 1e-3, "batch": 1024, "alpha": 1e-5, "max_epochs": 40, "patience": 5,
+             "seed": 42}
+
+
+def fit_nn_fixed_or_early(xt, yt, xv, yv, n_epochs=None, nn=None):
+    """Tabular MLP (sklearn, adam) in place of LightGBM for the direct model. Same matrices as make_matrices:
+    categoricals one-hot (levels of train), numerics median-filled (+ missing flag) and standardized (train stats,
+    clipped to +-10), target standardized. n_epochs=None: early stopping on (xv, yv) RMSLE (patience), prediction
+    of the best epoch; otherwise fixed n_epochs. Returns (log prediction, epochs)."""
+    import time
+    from sklearn.neural_network import MLPRegressor
+    cfg = {**NN_PARAMS, **(nn or {})}
+    num = [c for c in xt.columns if c not in CATEGORICAL]
+    med = xt[num].median()
+    miss = [c for c in num if xt[c].isna().any() or xv[c].isna().any()]
+
+    def design(x):
+        parts = [pd.get_dummies(x[c], prefix=c, dtype=np.float32) for c in CATEGORICAL]  # categories fixed by make_matrices
+        z = x[num].fillna(med).astype(np.float32)
+        parts += [z, x[miss].isna().astype(np.float32).add_suffix("_na")]
+        return pd.concat(parts, axis=1)
+
+    dt, dv = design(xt), design(xv)
+    zcols = num
+    mu, sd = dt[zcols].mean(), dt[zcols].std().replace(0, 1)
+    dt[zcols] = ((dt[zcols] - mu) / sd).clip(-10, 10)
+    dv[zcols] = ((dv[zcols] - mu) / sd).clip(-10, 10)
+    Xt, Xv = dt.to_numpy(np.float32), dv.to_numpy(np.float32)
+    ym, ys = float(np.mean(yt)), float(np.std(yt))
+    Yt = ((np.asarray(yt, np.float64) - ym) / ys).astype(np.float32)
+    yv_log = np.asarray(yv, np.float64)
+    model = MLPRegressor(hidden_layer_sizes=cfg["hidden"], learning_rate_init=cfg["lr"], batch_size=cfg["batch"],
+                         alpha=cfg["alpha"], random_state=cfg["seed"], shuffle=True)
+    n_max = cfg["max_epochs"] if n_epochs is None else int(n_epochs)
+    best, best_ep, best_pred, wait, t0 = np.inf, 0, None, 0, time.time()
+    print(f"  [NN] inputs {Xt.shape[1]} ({len(num)} numeric, {len(miss)} missing flags) | train {len(Xt):,} valid "
+          f"{len(Xv):,} | layers {cfg['hidden']} | {'early stopping' if n_epochs is None else f'fixed {n_max} epochs'}",
+          flush=True)
+    for ep in range(1, n_max + 1):
+        model.partial_fit(Xt, Yt)
+        pred = model.predict(Xv).astype(np.float64) * ys + ym
+        score = float(np.sqrt(np.mean((np.clip(pred, 0, None) - yv_log) ** 2)))
+        print(f"  [NN] epoch {ep}/{n_max} | train loss {model.loss_:.5f} | valid RMSLE {score:.6f} | "
+              f"{time.time() - t0:.0f}s", flush=True)
+        if n_epochs is not None:
+            best_pred, best_ep = pred, ep
+            continue
+        if score < best - 1e-6:
+            best, best_ep, best_pred, wait = score, ep, pred, 0
+        else:
+            wait += 1
+            if wait >= cfg["patience"]:
+                break
+    return best_pred, best_ep
+
+
 def run_variant_fold23(variant, reference_dir, output_dir, iter_mode="early", ridge_features=25, fixed_from=None,
-                       specs=None, past_windows=None, drop_closures=False, bt_fixed_iter=None):
+                       specs=None, past_windows=None, drop_closures=False, bt_fixed_iter=None,
+                       train_filter=None, train_start=None, recent_weight=None, same_iter=False):
     """Single global LightGBM variant vs Trial17 on folds 2/3 (25 features, TRIAL17_PARAMS, no post-processing).
 
     variant: "linear_tree" (linear_tree=True, linear_lambda=1.0) or
@@ -607,7 +666,9 @@ def run_variant_fold23(variant, reference_dir, output_dir, iter_mode="early", ri
                "iter_mode": iter_mode, "variant_iters_from": str(fixed_from) if fixed_from else None,
                "ridge_features": ridge_cols if variant == "ridge_residual" else None,
                "ridge": "alpha=1.0 lsqr, one-hot categoricals, median impute + indicator, scaler; in-sample on train",
-               "folds": specs or SPECS, "drop_closures": CLOSURE_RUNS if drop_closures else None, "reference_dir": str(reference_dir), "post_processing": "none",
+               "folds": specs or SPECS, "drop_closures": CLOSURE_RUNS if drop_closures else None,
+               "train_filter": train_filter, "train_start": train_start, "recent_weight": recent_weight,
+               "same_iter_as_trial17": same_iter, "reference_dir": str(reference_dir), "post_processing": "none",
                "backtest_iterations": "inner holdout (last 16 days before cutoff) early stopping, then full refit (Trial17 and variant)"},
               output / "config.json")
     print(f"{variant} | Fold 2 + Fold 3 | iter_mode={iter_mode} | output {output}", flush=True)
@@ -622,13 +683,14 @@ def run_variant_fold23(variant, reference_dir, output_dir, iter_mode="early", ri
             closed = closure_mask(train)
             print(f"[{fold.upper()}] drop closure rows from train: {int(closed.sum()):,} / {len(train):,}", flush=True)
             train = train.loc[~closed].copy()
+        train, weight = train_changes(train, fold, train_filter, train_start, recent_weight)
         if cv is not None:
             valid[CV] = valid.store_nbr.map(cv.loc[spec["valid_start"]]).astype(float)
         is_bt = fold not in SPECS
         if is_bt and fold == "fold1":
             # 2017 Fold1: both models use their own Fold2 early-stopping best_iteration (needs --fixed-iter-from).
             n_base = int(reference_scores.loc["fold2", "best_iteration"])
-            n_var = int(variant_iters["fold2"])
+            n_var = n_base if same_iter else int(variant_iters["fold2"])
             print(f"\n[{fold.upper()} {n_fold}] fixed iterations from Fold2: Trial17 {n_base}, {variant} {n_var}",
                   flush=True)
         elif is_bt:
@@ -657,14 +719,17 @@ def run_variant_fold23(variant, reference_dir, output_dir, iter_mode="early", ri
                 print(f"[{fold.upper()}] Trial17 inner best_iter={n_base} | {(time.time() - t0) / 60:.1f} min",
                       flush=True)
             t0 = time.time()
+            itr, w_in = train_changes(itr, fold + "-inner", train_filter, train_start, recent_weight)
             xt, xv = make_matrices(itr, iva, variant_features)
-            if bt_fixed_iter:  # same fixed iteration for every compared variant (no inner early stopping)
+            if same_iter:  # variant refit with Trial17's own inner best_iter (no variant inner training)
+                n_var = n_base
+            elif bt_fixed_iter:  # same fixed iteration for every compared variant (no inner early stopping)
                 n_var = int(bt_fixed_iter)
             elif variant == "tweedie":
                 _, n_var = fit_fixed_or_early(xt, itr["sales"], xv, iva["sales"], None, extra,
                                               eval_metric=rmsle_raw_eval)
             else:
-                _, n_var = fit_fixed_or_early(xt, itr[TARGET], xv, iva[TARGET], None, extra)
+                _, n_var = fit_fixed_or_early(xt, itr[TARGET], xv, iva[TARGET], None, extra, weight=w_in)
             print(f"[{fold.upper()}] {variant} inner best_iter={n_var} | {(time.time() - t0) / 60:.1f} min", flush=True)
             del xt, xv, itr, iva
             gc.collect()
@@ -724,8 +789,11 @@ def run_variant_fold23(variant, reference_dir, output_dir, iter_mode="early", ri
             raw, best = fit_fixed_or_early(xt, train["sales"], xv, valid["sales"], n_iter, extra,
                                            eval_metric=rmsle_raw_eval)
             pred = np.log1p(np.clip(raw, 0, None))
+        elif variant == "nn":  # Trial17 features / rows, MLP in place of LightGBM; n_iter = epochs
+            pred, best = fit_nn_fixed_or_early(xt, train[TARGET], xv, valid[TARGET], n_iter)
         else:
-            pred, best = fit_fixed_or_early(xt, train[TARGET], xv, valid[TARGET], n_iter, extra, init, init_v)
+            pred, best = fit_fixed_or_early(xt, train[TARGET], xv, valid[TARGET], n_iter, extra, init, init_v,
+                                            weight=weight)
         del xt, xv
         gc.collect()
         actual = valid["sales"].to_numpy(dtype=np.float64)
@@ -759,6 +827,49 @@ CLOSURE_RUNS = [  # store-level daily total sales == 0 for >= 23 consecutive day
     (18, "2016-08-15", "2016-12-02"), (24, "2014-04-14", "2014-07-23"), (25, "2016-08-22", "2016-10-26"),
     (12, "2015-03-30", "2015-05-28"), (14, "2014-08-04", "2014-09-10"), (30, "2013-07-08", "2013-07-30"),
 ]
+
+
+def train_changes(train, label, train_filter=None, train_start=None, recent_weight=None):
+    """Training-only row changes (features were computed on the unchanged data; validation untouched).
+
+    train_filter "preopen": drop rows before each store's first day with store total sales > 0 (B1).
+                 "prelaunch": drop rows before each store x family's first sale > 0 (B2; never-sold series
+                 are dropped entirely). First-sale dates come from this training frame only (no leakage).
+    train_start: drop rows before this date (A1).
+    recent_weight: rows in the last 365 days before the cutoff get this sample weight, others 1 (A2).
+    """
+    n0 = len(train)
+    # New Year: almost every store sells nothing on 01-01, so a first sale on 01-02 means the
+    # series/store already existed -> start from 01-01 (nothing dropped because of the holiday).
+    new_year = lambda d: d.where(~((d.dt.month == 1) & (d.dt.day == 2)), d - pd.Timedelta(days=1))
+    if train_filter == "preopen":
+        day = train.groupby(["store_nbr", "date"], observed=True).sales.sum()
+        first = new_year(day[day > 0].reset_index().groupby("store_nbr", observed=True).date.min())
+        late = first[first > train["date"].min()]
+        print(f"[{label.upper()}] pre-open stores: " + ", ".join(f"{s}({d.date()})" for s, d in late.items()), flush=True)
+        train = train.loc[train["date"] >= train["store_nbr"].map(first).astype("datetime64[ns]")]
+    elif train_filter == "prelaunch":
+        first = new_year(train.loc[train["sales"] > 0].groupby(KEYS, observed=True).date.min())
+        key = pd.MultiIndex.from_frame(train[KEYS])
+        start = pd.Series(first.reindex(key).to_numpy(), index=train.index)
+        print(f"[{label.upper()}] late-start series: {int((first > train['date'].min()).sum())} / {len(first)}; "
+              f"never sold in train: {int(start.isna().groupby([train[k] for k in KEYS], observed=True).all().sum())}",
+              flush=True)
+        train = train.loc[start.notna() & (train["date"] >= start)]
+    if train_start:
+        train = train.loc[train["date"] >= pd.Timestamp(train_start)]
+    if len(train) != n0:
+        print(f"[{label.upper()}] train rows {n0:,} -> {len(train):,} (dropped {n0 - len(train):,}; "
+              f"filter={train_filter}, start={train_start}) | first date {train['date'].min().date()}", flush=True)
+        train = train.copy()
+    weight = None
+    if recent_weight:
+        cutoff = train["date"].max()
+        recent = (train["date"] > cutoff - pd.Timedelta(days=365)).to_numpy()
+        weight = np.where(recent, float(recent_weight), 1.0)
+        print(f"[{label.upper()}] recent-365d weight {recent_weight}: {int(recent.sum()):,} / {len(train):,} rows "
+              f"(from {(cutoff - pd.Timedelta(days=364)).date()})", flush=True)
+    return train, weight
 
 
 def closure_mask(frame: pd.DataFrame) -> pd.Series:
@@ -984,7 +1095,371 @@ def run_group_fold23(group_col, reference_dir, output_dir, fixed_from=None, spec
     print("[COMPLETE]", output, flush=True)
 
 
+# ---------------- Direct multi-horizon model (D1 / D2 / D3) ----------------
+# Origin = the day before each scored window (test: 2017-08-15). Training samples: the 20 earlier origins on the
+# same weekday (origin - 7k, k=1..20), targets h=1..16 days after the origin, only targets <= the cutoff.
+# Every feature uses sales up to the origin only (promotions of the next 16 days are known in advance).
+DIRECT_SPLITS = {"d1": [(1, 16)], "d2": [(1, 4), (5, 8), (9, 16)], "d3": [(h, h) for h in range(1, 17)]}
+DIRECT_ORIGINS = 20
+DIRECT_HIST = (3, 7, 14, 28, 56)
+DIRECT_NZ = (7, 28, 56)
+DIRECT_FEATURES = (BASE23 + ["sales_lag_364", "h"] + [f"mean_{w}" for w in DIRECT_HIST]
+                   + [f"nonzero_{w}" for w in DIRECT_NZ]
+                   + ["days_since_sale", "dow_mean_4", "dow_mean_8", "promo_prev14", "promo_next16"])
+DIRECT_PERIODS = {**SPECS, **{k: BT_SPECS[k] for k in ["backtest1", "backtest3", "backtest2", "fold1"]}}
+T17_CACHE_ITER = {"fold2": 7996, "fold3": 6839, "fold1": 6839, "backtest1": 7358, "backtest2": 1020, "backtest3": 6853}
+# Extra feature sets for D1 (--direct-extra), all computed from data up to the origin (calendar of the target excepted)
+#  p1: upper-level flow (store total 7/28-day trend, family national 7/28-day trend, series share of its store, 28 days)
+#  p2: series weekday ratio (same weekday mean over the last 8 weeks / 56-day mean, raw sales)
+#  p3: zero / small sales (log mean on nonzero days 28/56, longest zero run in 56 days; the 28-day sale probability
+#      and the current zero run are already nonzero_28 and days_since_sale)
+#  p4: external (store transactions 7-day mean and 7/28 trend, target payday 15th/month end and days to it;
+#      no oil feature: make_matrices forbids oil features in this project)
+DIRECT_EXTRA = {"p1": ["store_tr_7_28", "fam_tr_7_28", "series_share_28"],
+                "p2": ["dow_ratio_8"],
+                "p3": ["nzmean_28", "nzmean_56", "max_zero_run_56"],
+                "p4": ["tx_mean_7", "tx_tr_7_28", "payday", "days_to_payday"]}
+
+
+def direct_external(dates: pd.DatetimeIndex, stores: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Transactions (dates x series, NaN if missing) and oil price (dates, forward-filled = past values only)."""
+    tx = pd.read_csv(PROJECT_ROOT / "data/transactions.csv", parse_dates=["date"])
+    tx = tx.pivot(index="date", columns="store_nbr", values="transactions").reindex(dates)
+    oil = pd.read_csv(PROJECT_ROOT / "data/oil.csv", parse_dates=["date"]).set_index("date")["dcoilwtico"]
+    oil = oil.reindex(dates.union(oil.index)).ffill().reindex(dates)
+    return tx.reindex(columns=stores).to_numpy(np.float64), oil.to_numpy(np.float64)
+
+
+def direct_arrays(df: pd.DataFrame) -> dict:
+    """Wide (date x series) arrays; df must be sorted by store, family, date with every date present."""
+    dates = pd.DatetimeIndex(np.sort(df["date"].unique()))
+    T = len(dates)
+    S = len(df) // T
+    if S * T != len(df) or not (df["date"].to_numpy().reshape(S, T) == dates.to_numpy()[None, :]).all():
+        raise ValueError("Direct model needs df sorted by series then date, complete calendar")
+    L = df[TARGET].to_numpy(dtype=np.float64).reshape(S, T).T
+    P = df["onpromotion"].to_numpy(dtype=np.float64).reshape(S, T).T
+    pos = np.where(L > 0, np.arange(T, dtype=np.float64)[:, None], np.nan)
+    last = pd.DataFrame(pos).ffill().to_numpy()  # last index with sales > 0, up to and including each date
+    store = df["store_nbr"].to_numpy()[::T].astype(int)
+    fam = pd.factorize(df["family"].to_numpy()[::T])[0]
+    tx, oil = direct_external(dates, store)
+    return {"L": L, "P": P, "last": last, "T": T, "S": S, "dates": dates, "store": store, "fam": fam,
+            "TX": tx, "oil": oil, "extra": []}
+
+
+def direct_extra_features(out: pd.DataFrame, A: dict, i: int, hs: np.ndarray, back: np.ndarray) -> None:
+    """Add the --direct-extra feature sets to a block (origin index i)."""
+    L, S, H = A["L"], A["S"], len(hs)
+    rep = lambda v: np.repeat(v, H)  # noqa: E731
+    R = np.expm1(L[max(0, i - 55):i + 1])  # raw sales, last 56 days up to the origin
+    grp = lambda v, g: pd.Series(v).groupby(g).transform("sum").to_numpy()  # noqa: E731
+    if "p1" in A["extra"]:
+        s7, s28 = R[-7:].sum(0), R[-28:].sum(0)
+        st7, st28 = grp(s7, A["store"]), grp(s28, A["store"])
+        fa7, fa28 = grp(s7, A["fam"]), grp(s28, A["fam"])
+        out["store_tr_7_28"] = rep(np.log1p(st7 / 7) - np.log1p(st28 / 28))
+        out["fam_tr_7_28"] = rep(np.log1p(fa7 / 7) - np.log1p(fa28 / 28))
+        out["series_share_28"] = rep(np.where(st28 > 0, s28 / np.where(st28 > 0, st28, 1), np.nan))
+    if "p2" in A["extra"]:
+        m56 = R.mean(0)
+        m = np.stack([np.expm1(L[i - b - 7 * np.arange(8)]).mean(0) for b in back], axis=1)  # S x H
+        out["dow_ratio_8"] = np.where(m56[:, None] > 0, m / np.where(m56 > 0, m56, 1)[:, None], np.nan).ravel()
+    if "p3" in A["extra"]:
+        for w in (28, 56):
+            x = L[i - w + 1:i + 1]
+            n = (x > 0).sum(0)
+            out[f"nzmean_{w}"] = rep(np.where(n > 0, x.sum(0) / np.maximum(n, 1), np.nan))
+        run, mx = np.zeros(S), np.zeros(S)
+        for row in L[i - 55:i + 1]:
+            run = np.where(row > 0, 0, run + 1)
+            mx = np.maximum(mx, run)
+        out["max_zero_run_56"] = rep(mx)
+    if "p4" in A["extra"]:
+        TX = A["TX"]
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)  # stores without transactions yet -> NaN
+            t7, t28 = np.nanmean(TX[i - 6:i + 1], 0), np.nanmean(TX[i - 27:i + 1], 0)
+        out["tx_mean_7"] = rep(np.log1p(t7))
+        out["tx_tr_7_28"] = rep(np.log1p(t7) - np.log1p(t28))
+        d = pd.DatetimeIndex(out["date"])
+        out["payday"] = ((d.day == 15) | d.is_month_end).astype(np.float64)
+        to15 = np.where(d.day <= 15, 15 - d.day, np.inf)
+        out["days_to_payday"] = np.minimum(to15, d.days_in_month - d.day).astype(np.float64)
+
+
+def direct_linear_forecast(A: dict, i: int, hs: np.ndarray, alpha: float = 1.0) -> np.ndarray:
+    """Per-series linear trend model fitted on the 365 days up to origin i (log1p sales), forecast for i + hs.
+    Design (shared by all series): intercept, trend, 6 weekday dummies, yearly Fourier k=4, holiday flag (date where
+    most stores have a holiday). Ridge (alpha, intercept unpenalized), one solve for all series. Returns S x H."""
+    L, dates = A["L"], A["dates"]
+    tr = np.arange(i - 364, i + 1)
+
+    def design(t):
+        d = dates[t] if t.max() < len(dates) else dates[0] + pd.to_timedelta(t, unit="D")
+        tt = (t - i) / 365.0
+        doy = 2 * np.pi * np.asarray(d.dayofyear, float) / 365.25
+        cols = [np.ones(len(t)), tt] + [(np.asarray(d.dayofweek) == k).astype(float) for k in range(1, 7)]
+        cols += [f(k * doy) for k in range(1, 5) for f in (np.sin, np.cos)]
+        cols.append(A["hol"][t])
+        return np.column_stack(cols)
+
+    X, Xf = design(tr), design(i + hs)
+    pen = alpha * np.eye(X.shape[1])
+    pen[0, 0] = 0
+    B = np.linalg.solve(X.T @ X + pen, X.T @ L[tr])  # p x S
+    return (Xf @ B).T
+
+
+def direct_block(df: pd.DataFrame, A: dict, i: int, hmax: int) -> pd.DataFrame:
+    """Rows for origin index i, horizons 1..hmax, ordered series-major then h (= store, family, date)."""
+    L, P, T, S = A["L"], A["P"], A["T"], A["S"]
+    if i - 55 < 0 or i - 6 - 7 * 7 < 0 or i + 16 > T - 1:
+        raise ValueError(f"Origin {A['dates'][i].date()} lacks history or next-16-day promotions")
+    hs = np.arange(1, hmax + 1)
+    idx = (np.arange(S)[:, None] * T + (i + hs)[None, :]).ravel()
+    out = df.iloc[idx][["date"] + BASE23 + ["sales_lag_364", "sales", TARGET]].reset_index(drop=True)
+    rep = lambda v: np.repeat(v, hmax)  # noqa: E731
+    for w in DIRECT_HIST:
+        out[f"mean_{w}"] = rep(L[i - w + 1:i + 1].mean(0))
+    for w in DIRECT_NZ:
+        out[f"nonzero_{w}"] = rep((L[i - w + 1:i + 1] > 0).sum(0).astype(np.float64))
+    out["days_since_sale"] = rep(i - A["last"][i])  # NaN if never sold
+    out["promo_prev14"] = rep(P[i - 13:i + 1].sum(0))
+    out["promo_next16"] = rep(P[i + 1:i + 17].sum(0))
+    back = (7 * np.ceil(hs / 7) - hs).astype(int)  # latest date <= origin on the target's weekday = i - back
+    for k in (4, 8):
+        m = np.stack([L[i - b - 7 * np.arange(k)].mean(0) for b in back], axis=1)  # S x H
+        out[f"dow_mean_{k}"] = m.ravel()
+    if A["extra"]:
+        direct_extra_features(out, A, i, hs, back)
+    if A.get("linear"):
+        out["lin_fc"] = direct_linear_forecast(A, i, hs).ravel()  # series-major then h, same as idx
+    out["h"] = np.tile(hs, S)
+    out["origin"] = A["dates"][i]
+    if not (out["date"] == out["origin"] + pd.to_timedelta(out["h"], unit="D")).all():
+        raise AssertionError("Target date != origin + h")
+    return out
+
+
+def direct_train(df: pd.DataFrame, A: dict, cutoff_i: int, n_origins: int | None = None) -> pd.DataFrame:
+    """Samples for a cutoff: n same-weekday origins before it (default 20), only targets on or before the cutoff."""
+    blocks = [direct_block(df, A, cutoff_i - 7 * k, min(16, 7 * k))
+              for k in range(1, (n_origins or DIRECT_ORIGINS) + 1)]
+    return pd.concat(blocks, ignore_index=True)
+
+
+def direct_family_groups(df: pd.DataFrame, split: str) -> dict[str, list[str]]:
+    """global: all families; family: one group each; group6: families sorted by 2016 mean log1p sales into 6 groups (group4: 4)
+    (2016 = before every Fold window; the 2016 backtests would see their own year, so use only with F1-F3);
+    vol4: families sorted by the coefficient of variation (std / mean) of their national daily sales in 2016, 4 groups."""
+    fams = sorted(df["family"].astype(str).unique())
+    if split == "global":
+        return {"all": fams}
+    if split == "family":
+        return {f: [f] for f in fams}
+    d16 = df.loc[df["date"].dt.year == 2016]
+    if split == "vol4":  # coefficient of variation of the family's national daily sales in 2016, 4 equal groups
+        daily = d16.groupby([d16["family"].astype(str), "date"])["sales"].sum()
+        cv = daily.groupby(level=0).agg(lambda v: v.std() / v.mean() if v.mean() > 0 else np.inf).sort_values()
+        return {f"v{k + 1}": list(c) for k, c in enumerate(np.array_split(cv.index.to_numpy(), 4))}
+    if split == "sales7":  # 2016 mean daily sales per store, finer below 10: <2, 2-6, 6-10, 10-50, 50-300, 300-1000, >=1000
+        m = d16.groupby(d16["family"].astype(str))["sales"].mean()
+        cut = np.digitize(m.to_numpy(), [2, 6, 10, 50, 300, 1000])
+        return {f"s{k + 1}": sorted(m.index[cut == k].tolist()) for k in range(7)}
+    y = d16.groupby(d16["family"].astype(str))[TARGET].mean().sort_values()
+    n = 4 if split == "group4" else 6
+    return {f"g{k + 1}": list(c) for k, c in enumerate(np.array_split(y.index.to_numpy(), n))}
+
+
+def direct_features(A: dict) -> list[str]:
+    return list(DIRECT_FEATURES) + [c for p in A["extra"] for c in DIRECT_EXTRA[p]]
+
+
+def direct_leak_check(df: pd.DataFrame, A: dict) -> None:
+    """Features at an origin must not change when sales after the origin are scrambled."""
+    rng = np.random.default_rng(0)
+    for name in ["fold3", "backtest2"]:
+        i = A["dates"].get_loc(pd.Timestamp(DIRECT_PERIODS[name]["train_end"]))
+        a = direct_block(df, A, i, 16)
+        L2 = A["L"].copy()
+        L2[i + 1:] = rng.uniform(0, 8, L2[i + 1:].shape)
+        pos = np.where(L2 > 0, np.arange(A["T"], dtype=np.float64)[:, None], np.nan)
+        TX2, oil2 = A["TX"].copy(), A["oil"].copy()
+        TX2[i + 1:] = rng.uniform(100, 5000, TX2[i + 1:].shape)
+        oil2[i + 1:] = rng.uniform(20, 120, oil2[i + 1:].shape)
+        A2 = {**A, "L": L2, "last": pd.DataFrame(pos).ffill().to_numpy(), "TX": TX2, "oil": oil2}
+        b = direct_block(df, A2, i, 16)
+        feats = [c for c in direct_features(A) if c not in CATEGORICAL]
+        same = np.allclose(a[feats].to_numpy(float), b[feats].to_numpy(float), equal_nan=True)
+        print(f"[LEAK CHECK] {name} origin {A['dates'][i].date()}: features unchanged after scrambling "
+              f"future sales = {same}", flush=True)
+        if not same:
+            raise AssertionError("Future sales leak into direct features")
+        print(a.loc[a.h.isin([1, 8, 16])].head(3)[["date", "store_nbr", "family", "h", "sales", "mean_7",
+              "mean_28", "dow_mean_4", "days_since_sale", "promo_next16", "sales_lag_364"]].to_string(), flush=True)
+        ex = [c for p in A["extra"] for c in DIRECT_EXTRA[p]]
+        if ex:
+            print(a.loc[a.h.isin([1, 16])].head(2)[["date", "store_nbr", "family", "h"] + ex].to_string(), flush=True)
+            print("[EXTRA] NaN share: " + ", ".join(f"{c} {a[c].isna().mean():.3f}" for c in ex), flush=True)
+
+
+def run_direct(mode: str, output_dir: Path | None, periods: list[str], check_only: bool = False,
+               n_origins: int = DIRECT_ORIGINS, extra: list[str] | None = None, params: dict | None = None,
+               bt_fixed_iter: int | None = None, split: str = "global", model: str = "lgbm",
+               linear: str | None = None) -> None:
+    """D1/D2/D3 direct model vs Trial17 (cached fixed-iteration predictions), closure rows dropped from training.
+
+    Iterations (same protocol as run_variant_fold23): Fold2/Fold3 cross (each part early-stops on its own fold,
+    the other fold uses that count); Fold1 uses its own Fold2 count; backtests: inner holdout = the origin 16 days
+    before the cutoff (early stopping there), then refit on the full sample set. Closure days are not scored.
+    """
+    import time
+    os.chdir(PROJECT_ROOT)
+    t_all = time.time()
+    raw, test, holidays = original_pipeline()
+    df = prepare_features(raw)
+    del raw, test, holidays
+    gc.collect()
+    A = direct_arrays(df)
+    A["extra"] = list(extra or [])
+    if model == "nn" and params and "n_layers" in params:  # Optuna NN json -> NN config
+        params = {"hidden": tuple(max(32, params["width1"] // 2 ** k) for k in range(params["n_layers"])),
+                  "lr": params["lr"], "alpha": params["alpha"], "batch": params["batch"]}
+    if linear:  # (2) trend model: "alone" = linear forecast only, "init" = LightGBM on the residual (init_score)
+        H = df["holiday_count"].to_numpy(dtype=np.float64).reshape(A["S"], A["T"]).T > 0
+        A["hol"], A["linear"] = (H.mean(1) > 0.5).astype(float), linear
+        print(f"[DIRECT] linear trend model ({linear}): holiday-flag dates {int(A['hol'].sum())}", flush=True)
+    FEATS = direct_features(A)
+    print(f"[DIRECT] extra feature sets {A['extra'] or 'none'}: {[c for p in A['extra'] for c in DIRECT_EXTRA[p]]}", flush=True)
+    print(f"[DIRECT] arrays {A['T']} days x {A['S']} series | {(time.time() - t_all) / 60:.1f} min", flush=True)
+    direct_leak_check(df, A)
+    if check_only:
+        i = A["dates"].get_loc(pd.Timestamp(SPECS["fold2"]["train_end"]))
+        tr = direct_train(df, A, i)
+        print(f"[CHECK] fold2 train samples {len(tr):,} | origins {tr.origin.nunique()} "
+              f"({tr.origin.min().date()} ~ {tr.origin.max().date()}) | h counts {tr.h.value_counts().sort_index().tolist()}"
+              f" | closure rows {int(closure_mask(tr).sum())}", flush=True)
+        return
+    groups = direct_family_groups(df, split)
+    parts = [(lo, hi, g) for lo, hi in DIRECT_SPLITS[mode] for g in groups]
+    print(f"[DIRECT] split {split}: {len(groups)} group(s) x {len(DIRECT_SPLITS[mode])} h part(s) = {len(parts)} models "
+          f"per fit | " + " ; ".join(f"{g}: {len(f)} fam" for g, f in groups.items()), flush=True)
+    output = output_dir or PROJECT_ROOT / "results/direct_model" / f"{mode}_{datetime.now():%Y%m%d_%H%M%S}"
+    output.mkdir(parents=True)
+    save_json({"mode": mode, "model": model, "linear": linear, "nn": {**NN_PARAMS, **(params or {})} if model == "nn" else None, "split": split, "groups": groups, "parts": parts, "features": FEATS, "extra": A["extra"], "params": {**TRIAL17_PARAMS, **(params or {})},
+               "origins": f"{n_origins} same-weekday origins (origin-7k), targets <= cutoff",
+               "drop_closures_train": CLOSURE_RUNS, "closure_days_scored": False, "periods": periods,
+               "iterations": "F2/F3 cross, F1 = own F2, BT inner holdout (origin cutoff-16) then refit",
+               "trial17": {k: f"results/trial17_fixediter_cache/{k}_iter{v}.npy" for k, v in T17_CACHE_ITER.items()}},
+              output / "config.json")
+    print(f"[DIRECT {mode.upper()}] origins {n_origins} | {len(parts)} model(s) per period | periods {periods} | output {output}", flush=True)
+
+    def samples(cutoff_i, label):
+        tr = direct_train(df, A, cutoff_i, n_origins)
+        closed = closure_mask(tr)
+        print(f"[{label}] train samples {len(tr):,} (closure rows dropped {int(closed.sum()):,}) | origins "
+              f"{tr.origin.min().date()} ~ {tr.origin.max().date()}", flush=True)
+        return tr.loc[~closed].reset_index(drop=True)
+
+    def fit_parts(tr, va, iters, label):
+        pred, best = np.full(len(va), np.nan), []
+        for n_part, (lo, hi, g) in enumerate(parts):
+            t0 = time.time()
+            ft, fv = tr.family.astype(str).isin(groups[g]).to_numpy(), va.family.astype(str).isin(groups[g]).to_numpy()
+            mt, mv = tr.h.between(lo, hi).to_numpy() & ft, va.h.between(lo, hi).to_numpy() & fv
+            xt, xv = make_matrices(tr.loc[mt], va.loc[mv], FEATS)
+            n_iter = None if iters is None else iters[n_part]
+            print(f"[{label}] part {n_part + 1}/{len(parts)} h={lo}~{hi} group {g} | train {mt.sum():,} valid {mv.sum():,} | "
+                  f"{'early stopping' if n_iter is None else f'fixed {n_iter} iterations'}", flush=True)
+            if linear == "alone":  # linear forecast only (no trees)
+                p, b = va.loc[mv, "lin_fc"].to_numpy(), 0
+            elif linear == "init":  # trees on the residual of the linear forecast
+                p, b = fit_fixed_or_early(xt, tr.loc[mt, TARGET], xv, va.loc[mv, TARGET], n_iter, extra_params=params,
+                                          init=tr.loc[mt, "lin_fc"].to_numpy(), init_v=va.loc[mv, "lin_fc"].to_numpy())
+            elif model == "nn":  # n_iter = epochs
+                p, b = fit_nn_fixed_or_early(xt, tr.loc[mt, TARGET], xv, va.loc[mv, TARGET], n_iter, nn=params)
+            else:
+                p, b = fit_fixed_or_early(xt, tr.loc[mt, TARGET], xv, va.loc[mv, TARGET], n_iter, extra_params=params)
+            pred[mv] = p
+            best.append(b)
+            print(f"[{label}] part {n_part + 1}/{len(parts)} done: best_iter={b} | "
+                  f"part RMSLE {metrics(va.loc[mv, 'sales'].to_numpy(), p)['rmsle']:.6f} | "
+                  f"{(time.time() - t0) / 60:.1f} min", flush=True)
+            del xt, xv
+            gc.collect()
+        return pred, best
+
+    own = {}
+    overall = []
+    for n_period, fold in enumerate(periods, 1):
+        t_fold = time.time()
+        spec = DIRECT_PERIODS[fold]
+        ci = A["dates"].get_loc(pd.Timestamp(spec["train_end"]))
+        label = f"{fold.upper()} {n_period}/{len(periods)}"
+        print(f"\n=== [{label}] origin {spec['train_end']} -> scored {spec['valid_start']} ~ {spec['valid_end']}",
+              flush=True)
+        va = direct_block(df, A, ci, 16)
+        tr = samples(ci, label)
+        if fold in SPECS:
+            other = {"fold2": "fold3", "fold3": "fold2"}[fold]
+            for f in (fold, other):  # own early-stopping counts for both folds (cached within this run)
+                if f not in own:
+                    if f == fold:
+                        _, own[f] = fit_parts(tr, va, None, f"{label} early-stop {f}")
+                    else:
+                        oi = A["dates"].get_loc(pd.Timestamp(SPECS[f]["train_end"]))
+                        _, own[f] = fit_parts(samples(oi, f"{other.upper()} for iterations"),
+                                              direct_block(df, A, oi, 16), None, f"{label} early-stop {f}")
+            iters = own[other]
+            print(f"[{label}] cross iterations from {other}: {iters}", flush=True)
+        elif fold == "fold1":
+            if "fold2" not in own:
+                oi = A["dates"].get_loc(pd.Timestamp(SPECS["fold2"]["train_end"]))
+                _, own["fold2"] = fit_parts(samples(oi, "FOLD2 for iterations"), direct_block(df, A, oi, 16),
+                                            None, f"{label} early-stop fold2")
+            iters = own["fold2"]
+            print(f"[{label}] iterations from own Fold2: {iters}", flush=True)
+        elif bt_fixed_iter:
+            iters = [bt_fixed_iter] * len(parts)
+            print(f"[{label}] fixed iterations {iters} (--direct-bt-iter, no inner holdout)", flush=True)
+        else:
+            ii = ci - 16
+            print(f"[{label}] inner holdout origin {A['dates'][ii].date()}", flush=True)
+            _, iters = fit_parts(samples(ii, f"{label} inner"), direct_block(df, A, ii, 16), None, f"{label} inner")
+        pred, best = fit_parts(tr, va, iters, f"{label} final")
+        base = np.load(PROJECT_ROOT / "results/trial17_fixediter_cache" / f"{fold}_iter{T17_CACHE_ITER[fold]}.npy")
+        if len(base) != len(va):
+            raise ValueError("Trial17 cache length mismatch")
+        closed = closure_mask(va).to_numpy()
+        sc = ~closed
+        y = va["sales"].to_numpy(dtype=np.float64)
+        d, b = metrics(y[sc], pred[sc]), metrics(y[sc], base[sc])
+        row = {"fold": fold, "model": mode, "trial17_rmsle": b["rmsle"], "direct_rmsle": d["rmsle"],
+               "delta_rmsle": d["rmsle"] - b["rmsle"], "direct_mean_log_error": d["mean_log_error"],
+               "trial17_mean_log_error": b["mean_log_error"], "scored_rows": int(sc.sum()),
+               "closure_rows_not_scored": int(closed.sum()), "iterations": str(best),
+               "n_train": len(tr), "minutes": (time.time() - t_fold) / 60}
+        overall.append(row)
+        paired = va[ROW_KEYS + ["sales", "onpromotion", "h"]].copy()
+        paired["closed"] = closed
+        paired["baseline_pred_log_unclipped"] = base
+        paired["experiment_pred_log_unclipped"] = pred
+        save_csv(paired, output / f"{fold}_paired_predictions.csv")
+        save_csv(pd.DataFrame(overall), output / "overall_comparison.csv")
+        print(f"[{fold.upper()} DONE] {mode} RMSLE={d['rmsle']:.6f} | Trial17 {b['rmsle']:.6f} | "
+              f"diff {row['delta_rmsle']:+.6f} | iters {best} | {row['minutes']:.1f} min | "
+              f"elapsed {(time.time() - t_all) / 60:.1f} min", flush=True)
+        del tr, va, paired
+        gc.collect()
+    print(pd.DataFrame(overall).round(6).to_string(index=False))
+    print("[COMPLETE]", output, flush=True)
+
+
 def main() -> None:
+    if os.environ.get("LOW_PRIORITY") and sys.platform == "win32":  # keep the laptop responsive during long runs
+        import ctypes
+        ctypes.windll.kernel32.SetPriorityClass(ctypes.windll.kernel32.GetCurrentProcess(), 0x4000)  # BELOW_NORMAL
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--reference-dir", type=Path, default=None)
     parser.add_argument("--output-dir", type=Path)
@@ -999,7 +1474,7 @@ def main() -> None:
     parser.add_argument("--fixed-iter-from", type=Path,
                         help="With --group-fold23: earlier run dir; use the other fold's best_iteration")
     # "trial17": plain Trial17 (25 features, TRIAL17_PARAMS) retrained by this function, e.g. with --drop-closures
-    modes.add_argument("--variant-fold23", choices=["linear_tree", "ridge_residual", "tweedie", "family_uplift", "past_rolling", "past_ema", "store_cv", "trial17"],
+    modes.add_argument("--variant-fold23", choices=["linear_tree", "ridge_residual", "tweedie", "family_uplift", "past_rolling", "past_ema", "store_cv", "trial17", "nn"],
                         help="Single global LightGBM variant vs Trial17 on folds 2/3")
     parser.add_argument("--group-extra-feature", choices=["rate7_28", "family721", "roll_7_28", "roll_28_56", "lag350", "recent7", "yoy7"],
                         help="With --group-fold23: add one feature to the group models only")
@@ -1014,14 +1489,48 @@ def main() -> None:
                         help="With --variant-fold23 --backtests: fixed variant iterations (no inner early stopping)")
     parser.add_argument("--drop-closures", action="store_true",
                         help="With --variant-fold23: drop the >=23-day store-closure rows from training only")
+    parser.add_argument("--train-filter", choices=["preopen", "prelaunch"],
+                        help="With --variant-fold23: drop rows before the store (preopen) / store x family "
+                             "(prelaunch) first sale from training only")
+    parser.add_argument("--train-start", help="With --variant-fold23: training rows from this date only")
+    parser.add_argument("--recent-weight", type=float,
+                        help="With --variant-fold23: sample weight for the last 365 days before the cutoff")
+    parser.add_argument("--same-iter", action="store_true",
+                        help="With --variant-fold23: variant uses Trial17's iterations (cross / Fold2 / inner)")
+    modes.add_argument("--direct", choices=list(DIRECT_SPLITS),
+                       help="Direct multi-horizon model: d1 (1 model), d2 (h 1-4/5-8/9-16), d3 (16 models)")
+    parser.add_argument("--direct-periods", nargs="+", choices=list(DIRECT_PERIODS),
+                        default=["fold2", "fold3", "backtest1", "backtest3", "backtest2", "fold1"])
+    parser.add_argument("--direct-origins", type=int, default=DIRECT_ORIGINS,
+                        help="With --direct: number of same-weekday origins (training samples)")
+    parser.add_argument("--direct-params", type=Path,
+                        help="With --direct: JSON file of LightGBM parameters overriding TRIAL17_PARAMS (e.g. Optuna)")
+    parser.add_argument("--direct-bt-iter", type=int,
+                        help="With --direct: fixed iterations for backtests instead of the inner-holdout early stop")
+    parser.add_argument("--direct-split", choices=["global", "group6", "group4", "sales7", "vol4", "family"], default="global",
+                        help="With --direct: one model (global), 6 family groups by sales level, or 33 family models")
+    parser.add_argument("--direct-linear", choices=["alone", "init"],
+                        help="With --direct: (2) per-series linear trend model alone, or as init_score of the trees")
+    parser.add_argument("--direct-model", choices=["lgbm", "nn"], default="lgbm",
+                        help="With --direct: LightGBM (default) or a tabular MLP (sklearn, same features/samples)")
+    parser.add_argument("--direct-extra", nargs="+", choices=list(DIRECT_EXTRA), default=[],
+                        help="With --direct: extra feature sets p1 (upper-level flow), p2 (weekday ratio), "
+                             "p3 (zero/small sales), p4 (transactions, payday, oil)")
     args = parser.parse_args()
+    if args.direct:
+        run_direct(args.direct, args.output_dir.resolve() if args.output_dir else None, args.direct_periods,
+                   args.check_only, args.direct_origins, args.direct_extra,
+                   json.loads(args.direct_params.read_text()) if args.direct_params else None, args.direct_bt_iter,
+                   args.direct_split, args.direct_model, args.direct_linear)
+        return
     if args.variant_fold23:
         run_variant_fold23(args.variant_fold23, (args.reference_dir or REFERENCE_DIR).resolve(),
                            args.output_dir.resolve() if args.output_dir else None,
                            args.iter_mode, args.ridge_features,
                            args.fixed_iter_from.resolve() if args.fixed_iter_from else None,
                            {k: BT_SPECS[k] for k in args.backtests} if args.backtests else None,
-                           args.past_windows, args.drop_closures, args.bt_fixed_iter)
+                           args.past_windows, args.drop_closures, args.bt_fixed_iter,
+                           args.train_filter, args.train_start, args.recent_weight, args.same_iter)
         return
     if args.group_fold23:
         run_group_fold23(args.group_fold23, (args.reference_dir or REFERENCE_DIR).resolve(),
