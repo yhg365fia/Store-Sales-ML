@@ -1,4 +1,4 @@
-# 📈 Store Sales — 시계열 첫 프로젝트 ML 회고
+# 📈 에콰도르 마트 판매량 16일 예측 — 시계열 첫 프로젝트 ML 회고
 
 > Kaggle [Store Sales - Time Series Forecasting](https://www.kaggle.com/competitions/store-sales-time-series-forecasting)
 
