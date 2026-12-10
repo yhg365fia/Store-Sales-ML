@@ -11,7 +11,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-ROOT = Path(r"C:\projects\Store Sales-ML")
+ROOT = Path(__file__).resolve().parent.parent
 RUNS = {"family": "per_family_lgbm_backtest", "store": "per_store_lgbm_backtest"}
 STARTS = {"backtest1": "2016-07-31", "backtest2": "2016-08-16"}
 

@@ -9,7 +9,6 @@ C+11 is solved back from B, then:
 Run from the project root:  py -u src/make_submission_direct_slots.py
 """
 from datetime import datetime
-from pathlib import Path
 
 import numpy as np
 import pandas as pd

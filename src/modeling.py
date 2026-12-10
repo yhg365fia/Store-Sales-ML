@@ -15,7 +15,7 @@ import lightgbm as lgb
 import numpy as np
 import pandas as pd
 
-PROJECT_ROOT = Path(r"C:\projects\Store Sales-ML")
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
 REFERENCE_DIR = (
     PROJECT_ROOT / "results" / "trial17_store_cv_28d_results" / "20261110_192821_456115"
 )

@@ -2,7 +2,7 @@
 
 > Kaggle [Store Sales - Time Series Forecasting](https://www.kaggle.com/competitions/store-sales-time-series-forecasting)
 
-**처음 해 본 시계열 예측 프로젝트에서 Public RMSLE 0.49044(첫 제출)를 0.40911까지 낮추며 실험 63개와 날짜별 직접 예측 실험을 기록했다.** 점수보다 크게 남은 것은 **"점수를 올리는 실험"에서 "모델이 못 맞히는 오차를 찾고, 근거 있는 방법으로 줄이는 실험"으로 바뀐 과정**이다. 이 README는 그 과정을 핵심만 요약하고, 자세한 기록은 [docs/](docs/)로 연결한다.
+**처음 해 본 시계열 예측 프로젝트에서 Public RMSLE 0.49044(첫 제출)를 0.40911까지 낮추며 실험 69개를 기록했다.** 점수보다 크게 남은 것은 **"점수를 올리는 실험"에서 "모델이 못 맞히는 오차를 찾고, 근거 있는 방법으로 줄이는 실험"으로 바뀐 과정**이다. 이 README는 그 과정을 핵심만 요약하고, 자세한 기록은 [docs/](docs/)로 연결한다.
 
 | 항목 | 내용 |
 |---|---|
@@ -125,7 +125,7 @@ Sales ≈ 공통 시간 패턴 + 매장 특성 + 품목 특성 + 매장·품목�
 | 17. D1 피처 보강 | 상위 묶음 흐름·요일 비율·0·소량 판매·거래량/급여일 (P1~P4) | 통과 기준 미달 | 접음. Fold 2·3 동시 개선 없음 |
 | 18. D1 튜닝 | D1 LightGBM 파라미터 Optuna, 목적 0.4×F2 + 0.6×F3 (목적 설계 Claude 추천) | **0.40911** | 채택. BT는 iteration을 고정해 다시 확인 |
 
-자세히: [docs/5. Experiments.md](docs/5.%20Experiments.md) (Exp 63까지) · 12~18단계는 [Day33,34](docs/daily/Day33,34.md)
+자세히: [docs/5. Experiments.md](docs/5.%20Experiments.md) (12~18단계는 Exp 62~69) · [Day33,34](docs/daily/Day33,34.md)
 
 ---
 
@@ -186,7 +186,7 @@ Sales ≈ 공통 시간 패턴 + 매장 특성 + 품목 특성 + 매장·품목�
 2. **다시 보기**: 전체 구성 기준(D1 있음 vs 없음)으로 보면 D1은 5구간 모두 전체를 개선했고, 5구간 모두 나빠지는 매장·품목은 없었다. 단독 기준으로 골라 D1을 뺀 파일은 백테스트에서 나빠졌다.
 3. **배운 점**: 새 모델은 단독 점수보다 **지금 구성의 오차와 반대 방향으로 움직이는지**로 판단한다. 휴점 매장 14처럼 기준선 조건 차이에서 나온 이득은 휴점 6매장 제외 채점으로 걸러냈다.
 
-자세히: [Day17~20](docs/daily/Day17~20.md) · [Day26](docs/daily/Day26,22,23,24,25.md) · [Day31,32](docs/daily/Day31,32.md) · [Day33,34](docs/daily/Day33,34.md) · [Experiments Exp 60·61](docs/5.%20Experiments.md)
+자세히: [Day17~20](docs/daily/Day17,18,19,20.md) · [Day26](docs/daily/Day26,22,23,24,25.md) · [Day31,32](docs/daily/Day31,32.md) · [Day33,34](docs/daily/Day33,34.md) · [Experiments Exp 60·61·66·67](docs/5.%20Experiments.md)
 
 ---
 
@@ -239,7 +239,7 @@ pip install -r requirements.txt
 py -u "src/make_submission_c11_rolling2.py" --drop-closures --roll "7,14:0.45 7,28:0.20" --roll-exclude "GROCERY I|HOME CARE|MAGAZINES|PRODUCE"
 ```
 
-> 위 명령은 0.41381 구성까지 만든다. 이 스크립트는 `submissions/`의 80:20 블렌드 예측과 Trial17 예측을 입력으로 쓴다. 0.41339 이후 단계는 [Day33,34](docs/daily/Day33,34.md)에 기록되어 있다. 이 파일들을 만드는 앞 단계는 [docs/5. Experiments.md](docs/5.%20Experiments.md)에 기록되어 있다.
+> 위 명령은 0.41381 구성까지 만든다. 이 스크립트는 `submissions/`의 80:20 블렌드 예측과 Trial17 예측을 입력으로 쓴다. 0.41339 이후 단계는 [docs/5. Experiments.md](docs/5.%20Experiments.md) Exp 64~69와 [Day33,34](docs/daily/Day33,34.md)에 기록되어 있다. 이 파일들을 만드는 앞 단계는 [docs/5. Experiments.md](docs/5.%20Experiments.md)에 기록되어 있다.
 
 ### 문서 안내
 | 문서 | 내용 |
@@ -248,7 +248,7 @@ py -u "src/make_submission_c11_rolling2.py" --drop-closures --roll "7,14:0.45 7,
 | [2. Preprocessing](docs/2.%20Preprocessing.md) | 로그 변환, 결측·누락 날짜, 외부 데이터 처리 |
 | [3. Feature Engineering](docs/3.%20Feature_Engineering.md) | 날짜·판촉·휴일 피처 설계 |
 | [4. Modeling](docs/4.%20Modeling.md) | 평가 방식, 기본 모델, 첫 제출 |
-| [5. Experiments](docs/5.%20Experiments.md) | 실험 63개 전체 기록 |
+| [5. Experiments](docs/5.%20Experiments.md) | 실험 69개 전체 기록 (12/8 Optuna까지) |
 | [daily/](docs/daily/) | Day01~34 데일리 회고 |
 
 ---
@@ -265,4 +265,4 @@ py -u "src/make_submission_c11_rolling2.py" --drop-closures --roll "7,14:0.45 7,
 
 > **느낀 점**
 >
-> 내가 생각보다 하나의 문제를 이렇게 오래, 그리고 깊게 볼 수 있었다는데에 놀랐다. 추천시스템 개발자로서 필요한 ml 과 시계열 능력을 키우기 위해 이 프로젝트를 시작했으며, 총 2달동안 진행하였다. 내가 생각하기에 아직 내가 많이 부족하고 이 데이터와 오차에 대해 잘 이해하지 못하고 있음을 느끼기 때문에, 프로젝트를 더 이어나가고 싶은 마음은 크다. 그러나 처음 이 캐글을 한 이유는 시계열을 경험해보고 캐글 능력을 키우는 것이었으며 시간이 많이 지체되어 집중력이 떨어지기도 하고 지치기도 한다는 점에서 이쯤에서 마치려고 한다. 현재는 퍼블릭 점수도 겨우 상위 50퍼 안에 드는 수준이지만, 내 점수에서는 개선이 꾸준했고, 내가 배운점들은 매우 값지다. 다음 ml 프로젝트에서 이번 프로젝트로 얻은 나의 기반 능력을 활용해, 데이터의 도메인적 특성을 결합하는 사고와, 오차분석 능력과, 그것을 실험으로 이어가거나 새로운 아이디어로 나아가는 과정으로써 더 경험하고 싶다. 때로는 방향을 잃을때도 있었고, 때로는 소름돋으며 배울 수 있었던 깊은 프로젝트였다.
+> 하나의 문제를 오랜 기간 깊게 파고들 수 있다는 것을 확인했다. 추천시스템 개발자에게 필요한 ml과 시계열 역량을 키우기 위해 이 프로젝트를 시작했고, 총 2달 동안 진행했다. 아직 이 데이터와 오차를 충분히 이해하지 못했다고 생각해 더 이어가고 싶은 마음도 있다. 그러나 처음 목표가 시계열을 경험하고 캐글 역량을 키우는 것이었고, 진행 기간이 길어지면서 효율이 떨어지고 있어 이쯤에서 마무리하려 한다. Public 점수는 상위 50% 안쪽이지만 점수는 꾸준히 개선되었고, 이 과정에서 얻은 경험은 의미가 크다. 다음 ml 프로젝트에서는 이번에 쌓은 기반을 바탕으로, 데이터의 도메인 특성을 결합하는 사고와 오차 분석 능력을 실험과 새로운 아이디어로 이어가고 싶다. 방향을 잃은 시기도 있었지만, 그만큼 많이 배운 프로젝트였다.

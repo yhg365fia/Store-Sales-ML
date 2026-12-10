@@ -13,7 +13,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-ROOT = Path(r"C:\projects\Store Sales-ML")
+ROOT = Path(__file__).resolve().parent.parent
 CACHE = ROOT / "results/trial17_fixediter_cache"
 FOLDS = {  # name: (start, end, cache file)
     "fold2": ("2017-07-15", "2017-07-30", "fold2_iter7996.npy"),

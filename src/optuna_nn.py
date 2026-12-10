@@ -11,7 +11,6 @@ Run from the project root:  py -u src/optuna_nn.py [minutes, default 90]
 import json
 import sys
 import time
-from pathlib import Path
 
 import numpy as np
 import optuna

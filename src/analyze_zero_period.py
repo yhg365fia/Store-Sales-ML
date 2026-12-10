@@ -11,7 +11,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-ROOT = Path(r"C:\projects\Store Sales-ML")
+ROOT = Path(__file__).resolve().parent.parent
 RUNS = ROOT / "results/zero_period_t17"
 CLOSURE_RUNS = [(18, "2016-08-15", "2016-12-02"), (25, "2016-08-22", "2016-10-26")]
 CLOSURE6 = [18, 24, 25, 12, 14, 30]

@@ -7,7 +7,6 @@ plus 0.41381 with GROCERY II Trial17 -> Tweedie swap 50% / 100% (dashed):
 
 Run from the project root:  .venv/Scripts/python.exe -u src/plot_g2_test_submissions.py
 """
-import json
 import sys
 from datetime import datetime
 from pathlib import Path

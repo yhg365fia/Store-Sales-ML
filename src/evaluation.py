@@ -14,7 +14,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-DEFAULT_INPUT = Path(r'C:\projects\Store Sales-ML\results\backtest_outputs\20261103_155940_882756\predictions.csv')
+DEFAULT_INPUT = Path(__file__).resolve().parent.parent / 'results' / 'backtest_outputs' / '20261103_155940_882756' / 'predictions.csv'
 KEYS = ['date', 'store_nbr', 'family']
 MODELS = {'ema7_oil': 'ema7_oil_mix_pred_sales', 'ema7': 'ema7_mix_pred_sales'}
 

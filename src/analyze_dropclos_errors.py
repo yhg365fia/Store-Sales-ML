@@ -12,7 +12,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from analyze_dropclos_models import BASE_DIRS, KEYS, LOGS, SAVED_80_20, weights
+from analyze_dropclos_models import BASE_DIRS, LOGS, SAVED_80_20, weights
 
 ROOT = Path(__file__).resolve().parent.parent
 OUT = LOGS / "dropclos_error_analysis"

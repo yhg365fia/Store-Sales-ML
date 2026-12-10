@@ -13,7 +13,6 @@ import ctypes
 import json
 import sys
 import time
-from pathlib import Path
 
 import numpy as np
 import optuna
@@ -23,7 +22,7 @@ import modeling as M
 from analyze_direct import OUT, baseline
 from analyze_dropclos_models import weights
 from analyze_dropclos_s1825_rolling import BASE, EXCL, rolling
-from analyze_new_base_040992 import D1, WIN, ZP, aligned
+from analyze_new_base_040992 import D1, ZP, aligned
 from make_submission_dropd_groups import blend
 
 if sys.platform == "win32":
